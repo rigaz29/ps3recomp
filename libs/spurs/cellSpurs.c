@@ -489,6 +489,7 @@ struct SpursPmSlot {
      * runs), and whether the long-run check has told of it. */
     volatile ULONGLONG run_ms;
     volatile LONG long_said;
+    volatile u64 run_ns;   /* the same, in ns (wid_prof_now_ns), for spurs_wid_now */
 };
 static struct SpursInst {
     u32 ea, nspus;
@@ -2406,12 +2407,14 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         const u64 ws_t0 = wid_slow_on() ? wid_prof_now_ns() : 0;
         if (now_i < PM_NOW_MAX) s_pm_now_wid[now_i] = (LONG)slot->wid;
         slot->long_said = 0;
+        slot->run_ns = wid_prof_now_ns();
         slot->run_ms = GetTickCount64();
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
         {   /* SPURS_LONG_RUN_MS: a run the check told of has ended */
             const ULONGLONG began = slot->run_ms;
             slot->run_ms = 0;
+            slot->run_ns = 0;
             if (slot->long_said)
                 fprintf(stderr, "[spurs-long] w%u on spu %u: that run ended after %.2f s\n", slot->wid,
                         slot->spu_num, (double)(GetTickCount64() - began) / 1000.0);
@@ -2812,6 +2815,29 @@ static DWORD WINAPI spurs_long_run_watch(LPVOID unused)
                 spurs_long_run_report(si, sl, now - t0, "[spurs-long]");
             }
         }
+    }
+    return 0;
+}
+
+/* For the audio's gap count (cellAudio.c, AUDIO_SPU_WID): what workload wid is doing this moment. 0 when no
+ * instance has it; else 1, with *running_us the time a worker has been running it (0 when none is) and *asked
+ * whether it is asked for -- a ready count, or its signal bit -- with no worker on it. Read without locks. */
+int spurs_wid_now(u32 wid, u32* running_us, int* asked)
+{
+    if (wid >= SPURS_MAX_WID || !s_workloads[wid].in_use) return 0;
+    const u64 now = wid_prof_now_ns();
+    for (int i = 0; i < MAX_SPURS_INST; i++) {
+        struct SpursInst* si = &s_inst[i];
+        if (!si->ea || s_workloads[wid].spurs_ea != si->ea) continue;
+        u32 run = 0;
+        for (u32 k = 0; k < si->nslots; k++) {
+            const u64 t0 = si->slots[k].run_ns;
+            if (t0 && si->slots[k].wid == wid && now >= t0) run = (u32)((now - t0) / 1000u) + 1u;
+        }
+        *running_us = run;
+        *asked = !run && (vm_read8(si->ea + wkl_ready_off(wid)) != 0 ||
+                          (vm_read16(si->ea + wkl_signal_off(wid)) & wkl_signal_bit(wid)) != 0);
+        return 1;
     }
     return 0;
 }

@@ -60,12 +60,30 @@ extern "C" {
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
-typedef struct { volatile long v; char pad_[64 - sizeof(long)]; } spu_ll_stripe;
+#pragma comment(lib, "Synchronization.lib")   /* WaitOnAddress, WakeByAddressSingle */
+typedef struct { volatile long v; volatile long waiters; char pad_[64 - 2 * sizeof(long)]; } spu_ll_stripe;
 static __declspec(align(64)) spu_ll_stripe g_ll[SPU_LL_NSTRIPE + 1];
 /* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
- * pause, and yield after a long wait. The bare exchange loop let GH3's four
- * idle job-policy pollers saturate the line and delay every other SPU atomic
- * -- FMOD's mixer task among them, 25-40 ms at a time. */
+ * pause. The bare exchange loop let GH3's four idle job-policy pollers saturate
+ * the line and delay every other SPU atomic -- FMOD's mixer task among them,
+ * 25-40 ms at a time.
+ *
+ * Then park, as the pthread path below does: the owner is an ordinary host
+ * thread, and with more busy threads than cores it can be preempted while it
+ * holds the stripe. Spinning on (a yield every 4096 pauses) kept the waiters on
+ * the cores the owner needed to run again: on a four-thread CPU God of War:
+ * Ascension's audio worker sat in one run for 30-40 ms, its blocks played as
+ * silence, and a higher priority for it changed nothing. So: some 2,000 pauses
+ * (~10-30 us, far past a running owner's hold), then sleep in WaitOnAddress
+ * until the stripe is released. The release wakes a sleeper only when one has
+ * said it waits, so the uncontended path stays one exchange each way.
+ * SPU_LL_PARK=0: spin only, as before. */
+static int spu_ll_park_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_LL_PARK"); on = e && *e == '0' ? 0 : 1; }
+    return on;
+}
 static inline void spu_ll_acquire(unsigned i)
 {
     volatile long* l = &g_ll[i].v;
@@ -79,15 +97,30 @@ static inline void spu_ll_acquire(unsigned i)
 #ifdef PS3_SPU_JOBCAP
             paused++;
 #endif
-            if (++spins >= 4096) { spins = 0; SwitchToThread(); }
+            if (++spins >= 2048 && spu_ll_park_on()) {
+                _InterlockedIncrement(&g_ll[i].waiters);
+                while (_InterlockedExchange(l, 1)) {
+                    long held = 1;
+                    WaitOnAddress((volatile void*)l, &held, sizeof held, 2);
+                }
+                _InterlockedDecrement(&g_ll[i].waiters);
+                goto got;
+            }
+            if (spins >= 4096) { spins = 0; SwitchToThread(); }
         } while (*l);
     }
+got:
 #ifdef PS3_SPU_JOBCAP
     SPU_JS_ADD(SPU_JS_LOCK, 1);
     if (paused) { SPU_JS_ADD(SPU_JS_LOCK_WAIT, 1); SPU_JS_ADD(SPU_JS_LOCK_SPIN, paused); }
 #endif
+    ;
 }
-static inline void spu_ll_release(unsigned i) { _InterlockedExchange(&g_ll[i].v, 0); }
+static inline void spu_ll_release(unsigned i)
+{
+    _InterlockedExchange(&g_ll[i].v, 0);
+    if (g_ll[i].waiters) WakeByAddressSingle((void*)&g_ll[i].v);
+}
 #elif defined(_WIN32)
 /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
 #include <stdatomic.h>

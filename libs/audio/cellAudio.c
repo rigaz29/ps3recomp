@@ -740,6 +740,52 @@ static void audio_ring_note(int p, const AudioPortSlot* port, const float* src, 
     zrun[p] = 0; sound[p] = 1;
 }
 
+/* Gaps, always counted: a block read all zero inside sound (a run of at most AUDIO_GAP_MAX between blocks with
+ * data) is one the title had not filled in time, and it plays as silence. At a gap's first silent block, what the
+ * title's audio SPU workload (AUDIO_SPU_WID; the port names it) is doing: a worker runs it (the work is late), it
+ * is asked for and no worker has it (no CPU for it), or nothing asks for it (the PPU side, which kicks it, is late).
+ * Every 5 s with gaps or device underruns, an [audio] line (the mixing thread); a problem report shows the last
+ * one's totals. Kinds: 0 running, 1 waiting for a worker, 2 not asked for, 3 not known. */
+static unsigned s_gap_n, s_gap_blocks, s_gap_kind[4], s_gap_run_max_us;
+static unsigned long long s_gap_tot, s_gap_tot_blocks, s_gap_tot_kind[4];
+
+static int audio_spu_wid(void)
+{
+    static int w = -2;
+    if (w == -2) { const char* e = getenv("AUDIO_SPU_WID"); w = e && *e ? atoi(e) : -1; }
+    return w;
+}
+
+static void audio_gap_note(int p, const float* src, u32 nch)
+{
+    static u32 zrun[CELL_AUDIO_PORT_MAX], run_us[CELL_AUDIO_PORT_MAX];
+    static u8 sound[CELL_AUDIO_PORT_MAX], kind[CELL_AUDIO_PORT_MAX];
+    if (!audio_block_has_data(src, nch)) {
+        if (sound[p] && zrun[p] == 0) {   /* the first silent block: what the audio's SPU work is doing now */
+            extern int spurs_wid_now(u32 wid, u32* running_us, int* asked);
+            const int wid = audio_spu_wid();
+            u32 running = 0;
+            int asked = 0;
+            kind[p] = 3;
+            run_us[p] = 0;
+            if (wid >= 0 && spurs_wid_now((u32)wid, &running, &asked)) {
+                kind[p] = running ? 0 : asked ? 1 : 2;
+                run_us[p] = running;
+            }
+        }
+        zrun[p]++;
+        return;
+    }
+    if (sound[p] && zrun[p] > 0 && zrun[p] <= AUDIO_GAP_MAX) {
+        s_gap_n++;
+        s_gap_blocks += zrun[p];
+        s_gap_kind[kind[p]]++;
+        if (run_us[p] > s_gap_run_max_us) s_gap_run_max_us = run_us[p];
+    }
+    zrun[p] = 0;
+    sound[p] = 1;
+}
+
 static int audio_rate_on(void)
 {
     static int on = -1;
@@ -787,6 +833,7 @@ static void audio_mix_one_block(void)
         u32 block_idx = (u32)(port->read_index % nblock);
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
+        audio_gap_note(p, src, nch);
         if (audio_rate_on()) audio_ring_note(p, port, src, nch, nblock);
 
         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
@@ -1076,6 +1123,32 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                 s_ar_gaps = s_ar_gap_blocks = s_ar_late = s_ar_quick = 0;
                 memset(s_ar_lead, 0, sizeof s_ar_lead);
                 n = z = 0; d0 = g_audio_dropped; u0 = g_audio_underruns; t0 = now; } } }
+        {   /* the gaps and the device's underruns, every 5 s with any (audio_gap_note) */
+            static ULONGLONG g0;
+            static unsigned long long gu0, gu_tot;
+            const ULONGLONG now = GetTickCount64();
+            if (!g0) { g0 = now; gu0 = g_audio_underruns; }
+            if (now - g0 >= 5000) {
+                const unsigned long long u = g_audio_underruns - gu0;
+                if (s_gap_n || u) {
+                    s_gap_tot += s_gap_n;
+                    s_gap_tot_blocks += s_gap_blocks;
+                    for (int k = 0; k < 4; k++) s_gap_tot_kind[k] += s_gap_kind[k];
+                    gu_tot += u;
+                    fprintf(stderr, "[audio] the last 5 s: %u gaps (%u blocks of silence), %llu underruns; at the gaps "
+                                    "the audio's SPU work was running %u (the longest for %.1f ms), waiting for a "
+                                    "worker %u, not asked for %u, not known %u | since the start: %llu gaps (%llu "
+                                    "blocks), %llu underruns, running %llu, waiting %llu, not asked %llu\n",
+                            s_gap_n, s_gap_blocks, u, s_gap_kind[0], s_gap_run_max_us / 1000.0, s_gap_kind[1],
+                            s_gap_kind[2], s_gap_kind[3], s_gap_tot, s_gap_tot_blocks, gu_tot, s_gap_tot_kind[0],
+                            s_gap_tot_kind[1], s_gap_tot_kind[2]);
+                }
+                s_gap_n = s_gap_blocks = s_gap_run_max_us = 0;
+                memset(s_gap_kind, 0, sizeof s_gap_kind);
+                g0 = now;
+                gu0 = g_audio_underruns;
+            }
+        }
 
         /* Notify event queues */
         audio_notify_event_queues();

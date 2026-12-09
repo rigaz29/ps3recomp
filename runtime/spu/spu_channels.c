@@ -3038,10 +3038,37 @@ void (*g_spu_missed_get)(const void* ctx, uint32_t ea, uint32_t lsa, uint32_t si
 /* And each run of code no lift has (spu_interp.c defines it; the micro-step's runs report to it too). */
 extern volatile long long* (*g_spu_missed_entry)(const void* ctx, uint32_t pc, int owner, const uint32_t sig[4]);
 
+/* The last GETs of this SPU thread into the top of local store (0x3FC00 up), where the WWS job
+ * manager keeps its stack and writes its interrupt stubs (LS 0x3FEC0): spu_bad_op_tell names them
+ * when a stub there is no code (issue #75). One compare a GET. */
+#define SPU_TOP_GET_LSA 0x3FC00u
+#define SPU_TOP_GET_N 8u
+static SPU_THREAD_LOCAL struct { uint32_t ea, lsa, size; unsigned long long nth; } t_top_get[SPU_TOP_GET_N];
+static SPU_THREAD_LOCAL unsigned long long t_get_n;
+static SPU_THREAD_LOCAL unsigned t_top_get_i;
+extern void (*g_spu_top_gets_tell)(void);   /* spu_interp.c */
+
+/* Only the calling thread's ring: the stub's SPU is the thread that runs it. */
+static void spu_top_gets_tell(void)
+{
+    fprintf(stderr, "[spu-badop]   GETs of this thread: %llu; the last into LS 0x%05X up:\n", t_get_n, SPU_TOP_GET_LSA);
+    for (unsigned i = 0; i < SPU_TOP_GET_N; i++)
+        if (t_top_get[i].size)
+            fprintf(stderr, "[spu-badop]     GET #%llu (%llu GETs ago) ea=0x%08X -> LS 0x%05X, %u bytes\n",
+                    t_top_get[i].nth, t_get_n - t_top_get[i].nth, t_top_get[i].ea, t_top_get[i].lsa,
+                    t_top_get[i].size);
+}
+
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
     SPU_JS_ADD(SPU_JS_NOTE_GET, 1);
+    ++t_get_n;
+    if (lsa + size > SPU_TOP_GET_LSA) {
+        const unsigned k = t_top_get_i++ % SPU_TOP_GET_N;
+        t_top_get[k].ea = ea; t_top_get[k].lsa = lsa; t_top_get[k].size = size; t_top_get[k].nth = t_get_n;
+        g_spu_top_gets_tell = spu_top_gets_tell;
+    }
     if (g_spu_missed_get) g_spu_missed_get(ctx, ea, lsa, size);
     spu_ovl_dump(ctx, ea, lsa, ls, size);
     /* Only a GET into a page that holds a resident span can end or change one

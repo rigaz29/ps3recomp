@@ -34,6 +34,9 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa);
 /* As spu_interp_run, but also hands back at stop_lsa (0 = no such point): the
  * return point of the drain the caller goes back to (spu_smc_microstep). */
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
+/* The SPU's state where the interpreter met a word no SPU runs, to stderr: the context, its
+ * registers, the words around pc and the last GETs into the top of local store (spu_channels.c). */
+void spu_bad_op_tell(const spu_context* ctx, uint32_t pc);
 
 /* The single dispatch point every computed branch routes through. If `target`
  * is a registered lifted entry, runs it; otherwise interprets from `target`.

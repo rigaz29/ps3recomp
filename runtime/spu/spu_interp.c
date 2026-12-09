@@ -20,6 +20,37 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 
 #include "spu_interp_tables.inc"   /* spu_op enum, spu_op_name[], spu_dec_* */
 
+/* Set by spu_channels.c once a GET lands in the top of local store: prints that thread's last such
+ * GETs. NULL where the interpreter is linked alone (tests). */
+void (*g_spu_top_gets_tell)(void);
+
+void spu_bad_op_tell(const spu_context* ctx, uint32_t pc)
+{
+    pc &= SPU_LS_MASK & ~3u;
+    fprintf(stderr, "[spu-badop] at LS 0x%05X: spu=%u img=%d policy_mode=%d resident ovl=%d task=%d; int_enable=%u "
+            "srr0=0x%05X irq_saved=%d resume=0x%05X drain_ret=0x%05X event status=0x%X mask=0x%X\n",
+            pc, ctx->spu_id, ctx->image_id, ctx->policy_mode, ctx->resident_ovl, ctx->resident_task,
+            ctx->int_enable, ctx->srr0 & SPU_LS_MASK, ctx->irq_saved, ctx->irq_resume_pc & SPU_LS_MASK,
+            ctx->drain_ret_pc & SPU_LS_MASK, ctx->event_status, ctx->event_mask);
+    for (int r = 0; r < 8; r += 4)
+        fprintf(stderr, "[spu-badop]   r%d..r%d: %08X %08X %08X %08X\n", r, r + 3, ctx->gpr[r]._u32[0],
+                ctx->gpr[r + 1]._u32[0], ctx->gpr[r + 2]._u32[0], ctx->gpr[r + 3]._u32[0]);
+    /* the words around pc, 16 to a line */
+    const uint32_t from = (pc - 0x40u) & SPU_LS_MASK;
+    for (uint32_t l = 0; l < 0x100u; l += 0x40u) {
+        char line[200];
+        int k = snprintf(line, sizeof line, "[spu-badop]   LS 0x%05X:", (from + l) & SPU_LS_MASK);
+        for (uint32_t i = 0; i < 0x40u && k > 0 && k < (int)sizeof line - 10; i += 4u) {
+            const uint32_t q = (from + l + i) & SPU_LS_MASK;
+            const uint32_t w = ((uint32_t)ctx->ls[q] << 24) | ((uint32_t)ctx->ls[q + 1] << 16) |
+                               ((uint32_t)ctx->ls[q + 2] << 8) | ctx->ls[q + 3];
+            k += snprintf(line + k, sizeof line - (size_t)k, " %08X", w);
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+    if (g_spu_top_gets_tell) g_spu_top_gets_tell();
+}
+
 /* Work descriptor for the next SYS_SPU_THREAD_STOP_RECEIVE_EVENT service, set
  * by the event-port send that wakes a sim SPU. Single-slot: dispatch is
  * synchronous -- the sending PPU thread runs the SPU inline. */
@@ -356,10 +387,17 @@ static int spu_step(spu_context* ctx) {
         if (hit) { extern void spu_trace_dump(uint32_t); spu_trace_dump(pc);
                    ctx->pc = pc; ctx->stop_code = 0x1000; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1; }
         break; }
-    default:
-        fprintf(stderr, "[spu_interp] unimplemented op '%s' (0x%08X) at LS 0x%05X\n",
-                d.op < SPU_OP_COUNT ? spu_op_name[d.op] : "?", insn, pc);
-        ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1;
+    default: {
+        /* A word no SPU runs. It can come back on every call of the same stub: issue #75's log held
+         * 1.5 GB of this line (the WWS interrupt stub at LS 0x3FEC0, ~forever). The first 8 and then
+         * one in 65536, with the count; the first two with the SPU's state (spu_bad_op_tell). */
+        static volatile long long s_bad_n;
+        const long long n = __atomic_add_fetch(&s_bad_n, 1, __ATOMIC_RELAXED);
+        if (n <= 8 || !(n & 0xFFFF))
+            fprintf(stderr, "[spu_interp] unimplemented op '%s' (0x%08X) at LS 0x%05X (img=%d spu=%u, %lld so far)\n",
+                    d.op < SPU_OP_COUNT ? spu_op_name[d.op] : "?", insn, pc, ctx->image_id, ctx->spu_id, n);
+        if (n <= 2) spu_bad_op_tell(ctx, pc);
+        ctx->pc = pc; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 1; }
     }
     ctx->pc = next;
     return 0;

@@ -46,6 +46,12 @@ int ps3_sysdlg_view(PS3SysDialog* out);
 int ps3_sysdlg_active(void);
 void ps3_sysdlg_pad(uint32_t buttons, int lx);
 
+/* Closing the game from the controller (system.pad_quit, on by default): Select and Start held together for a second
+ * ask whether to close it, and a yes calls quit. The renderer sets quit, as the way it closes its window. cellPad hands
+ * every report of port 0 to ps3_sysdlg_watch, packed as for ps3_sysdlg_pad. */
+void ps3_sysdlg_set_quit(void (*quit)(void));
+void ps3_sysdlg_watch(uint32_t buttons);
+
 /* The window: a key went down (a Windows virtual-key code). 1 if the question took it. */
 int ps3_sysdlg_key(int vk);
 

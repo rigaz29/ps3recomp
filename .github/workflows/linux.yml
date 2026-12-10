@@ -424,6 +424,13 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_savedata_param_sfo libs/system/tests/test_savedata_param_sfo.c
           /tmp/test_savedata_param_sfo
 
+      # Select and Start held for a second ask whether to close the game (sys_dialog.c): asked once a hold, No keeps
+      # the game, Yes calls the renderer's quit, system.pad_quit off asks nothing.
+      - name: Run the controller quit question test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_pad_quit libs/system/tests/test_pad_quit.c -lpthread
+          /tmp/test_pad_quit
+
       # The lv2 sync-primitive stress suite (mutex, cond, semaphore, event
       # queue) on host threads. It was Windows-only until the shim grew joinable
       # handles and multi-object waits; here it is the memory-model regression

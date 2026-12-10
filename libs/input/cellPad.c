@@ -2234,7 +2234,11 @@ emit:
      *
      * PAD_ALWAYS_CHANGE=1 restores the old always-a-packet behaviour. */
     /* A system question is up (sys_dialog.h, a save's deletion asking first): as on the PS3 the pad is the
-     * system's while it is, and the title is handed nothing pressed and the sticks at rest. */
+     * system's while it is, and the title is handed nothing pressed and the sticks at rest. Every report of port 0
+     * also goes to the watch for Select and Start held together, which asks whether to close the game. */
+    if (port_no == 0 && data->len > 0)
+        ps3_sysdlg_watch(((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
+                         (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF));
     if (ps3_sysdlg_active()) {
         if (port_no == 0 && data->len > 0)
             ps3_sysdlg_pad(((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |

@@ -3703,6 +3703,13 @@ static int d3d12_esc_quits(void)
     return v;
 }
 
+/* The player said yes to closing the game from the controller (sys_dialog.h): as the window's close button. */
+static void d3d12_quit_asked(void)
+{
+    if (s_d3d.hwnd) PostMessageW(s_d3d.hwnd, WM_CLOSE, 0, 0);
+    else s_d3d.window_closed = 1;
+}
+
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -7270,7 +7277,10 @@ static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd)
     if (vsb) vsb->lpVtbl->Release(vsb);
     if (psb) psb->lpVtbl->Release(psb);
     if (FAILED(hr)) { printf("[D3D12] overlay unavailable (0x%08lX)\n", hr); s_d3d.ov_pso = NULL; }
-    if (s_d3d.ov_pso) ps3_sysdlg_drawn();   /* the system's questions have somewhere to show */
+    if (s_d3d.ov_pso) {
+        ps3_sysdlg_drawn();   /* the system's questions have somewhere to show */
+        ps3_sysdlg_set_quit(d3d12_quit_asked);   /* and Select and Start held can close the game */
+    }
     static int started;
     if (s_d3d.ov_pso && ovs_on() && !started) {
         started = 1;

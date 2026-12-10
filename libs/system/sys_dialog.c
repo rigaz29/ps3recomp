@@ -5,6 +5,7 @@
 #include "ps3emu/ps3_settings.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -13,6 +14,7 @@
 static unsigned long long now_ms(void) { return GetTickCount64(); }
 static void sleep_ms(unsigned ms) { Sleep(ms); }
 #else
+#include <pthread.h>
 #include <time.h>
 static unsigned long long now_ms(void)
 {
@@ -32,6 +34,8 @@ static void sleep_ms(unsigned ms)
 #define BTN_RIGHT  0x0020u
 #define BTN_CIRCLE 0x2000u
 #define BTN_CROSS  0x4000u
+#define BTN_SELECT 0x0001u
+#define BTN_START  0x0008u
 #define SETTLE_MS  250           /* nothing is taken sooner after a question comes up */
 
 static volatile char s_lock;
@@ -183,4 +187,74 @@ int ps3_sysdlg_key(int vk)
     }
     unlock();
     return took;
+}
+
+/* --- closing the game from the controller ---------------------------------------------------------------------------
+ * Esc closes the game from the keyboard (system.esc_quits); a player with only a controller had no way but the
+ * window's. Select and Start held together for QUIT_HOLD_MS ask first, as deleting a save does: the game is the
+ * player's until they say yes. Start reaches the title as it is pressed, so the game is usually in its own pause
+ * menu behind the question, and stays there on a no. */
+#define QUIT_HOLD_MS 1000
+
+static void (*s_quit)(void);
+static int s_quit_on = -1;                /* system.pad_quit, read once */
+static unsigned long long s_quit_since;   /* when both went down; 0 while they are not */
+static int s_quit_done;                   /* this hold has asked: again only once they are let go */
+static int s_quit_asking;                 /* the question's thread runs */
+
+void ps3_sysdlg_set_quit(void (*quit)(void)) { s_quit = quit; }
+
+static void quit_ask(void)
+{
+    PS3SysDialog* d = (PS3SysDialog*)calloc(1, sizeof *d);
+    if (d) {
+        snprintf(d->title, sizeof d->title, "Close the Game");
+        snprintf(d->line[0], sizeof d->line[0], "What the game has not saved yet will be lost.");
+        snprintf(d->line[1], sizeof d->line[1], "Close the game?");
+        d->nlines = 2;
+        snprintf(d->choice[0], sizeof d->choice[0], "Yes");
+        snprintf(d->choice[1], sizeof d->choice[1], "No");
+        d->focus = 1;
+        printf("[sysdlg] Select and Start held: asking whether to close the game\n");
+        const int yes = ps3_sysdlg_ask(d, 1) == 0;
+        free(d);
+        if (yes && s_quit) {
+            printf("[sysdlg] closing the game, as the player asked\n");
+            s_quit();
+        }
+    }
+    __atomic_store_n(&s_quit_asking, 0, __ATOMIC_RELEASE);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI quit_thread(LPVOID arg) { (void)arg; quit_ask(); return 0; }
+#else
+static void* quit_thread(void* arg) { (void)arg; quit_ask(); return NULL; }
+#endif
+
+void ps3_sysdlg_watch(uint32_t b)
+{
+    if (!s_quit || !s_drawn) return;
+    if (s_quit_on < 0) s_quit_on = ps3_settings_bool("system", "pad_quit", NULL, 1);
+    if (!s_quit_on) return;
+    if ((b & (BTN_SELECT | BTN_START)) != (BTN_SELECT | BTN_START)) {
+        s_quit_since = 0;
+        s_quit_done = 0;
+        return;
+    }
+    if (s_quit_done || ps3_sysdlg_active()) return;
+    const unsigned long long t = now_ms();
+    if (!s_quit_since) { s_quit_since = t ? t : 1; return; }
+    if (t - s_quit_since < QUIT_HOLD_MS) return;
+    s_quit_done = 1;
+    if (__atomic_exchange_n(&s_quit_asking, 1, __ATOMIC_ACQUIRE)) return;
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 0, quit_thread, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+    else __atomic_store_n(&s_quit_asking, 0, __ATOMIC_RELEASE);
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, quit_thread, NULL) == 0) pthread_detach(th);
+    else __atomic_store_n(&s_quit_asking, 0, __ATOMIC_RELEASE);
+#endif
 }

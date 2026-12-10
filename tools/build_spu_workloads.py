@@ -150,7 +150,7 @@ def main():
         from spu_program_pipeline import build_programs
         sys.exit(build_programs(args, write_registry))
 
-    elfs = sorted(glob.glob(os.path.join(args.images, "*.elf")))
+    elfs = sorted(glob.glob(os.path.join(glob.escape(args.images), "*.elf")))   # [ ] in a folder's name are no pattern
     if not elfs:
         sys.exit(f"[build_spu_workloads] no *.elf in {args.images}")
 

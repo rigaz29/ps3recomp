@@ -463,7 +463,7 @@ def main():
     if args.engine_elf:
         return lift_engine_elf(args, register_c)
     JOBMODS = args.jobmods
-    mods = sorted(glob.glob(os.path.join(JOBMODS, "*.bin")))
+    mods = sorted(glob.glob(os.path.join(glob.escape(JOBMODS), "*.bin")))   # [ ] in a folder's name are no pattern
     if not mods:
         sys.exit(f"no jobmod_*.bin in {JOBMODS} -- run extract_jobmods.py first")
     os.makedirs(OUTDIR, exist_ok=True)

@@ -5825,8 +5825,8 @@ def main() -> None:
     # mtime.
     keep = {os.path.abspath(p) for p in paths}
     for stale in ([os.path.join(args.output, args.source_name)] +
-                  _glob.glob(os.path.join(args.output, f"{base}_*.c")) +
-                  _glob.glob(os.path.join(args.output, f"{base}_*.cpp"))):
+                  _glob.glob(os.path.join(_glob.escape(args.output), f"{_glob.escape(base)}_*.c")) +
+                  _glob.glob(os.path.join(_glob.escape(args.output), f"{_glob.escape(base)}_*.cpp"))):
         if os.path.exists(stale) and os.path.abspath(stale) not in keep:
             os.remove(stale)
             print(f"  removed stale {os.path.basename(stale)}")

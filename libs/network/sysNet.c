@@ -84,6 +84,8 @@ typedef struct {
     int           stream;   /* SOCK_STREAM or SOCK_STREAM_P2P */
     uint16_t      vport;    /* the P2P vport it was bound to */
     int           listening;
+    volatile long aborts;   /* sys_net_abort_socket calls: a wait that sees it change ends */
+    volatile long waiting;  /* calls waiting on it now */
 } net_socket_slot;
 
 static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
@@ -412,6 +414,56 @@ int32_t sys_net_bnet_close(int32_t s)
     return 0;
 }
 
+/* sys_net_abort_socket: the calls waiting on the socket now end with EINTR (lv2 wakes its waiters so), and the socket
+ * stays as it is. A title stops a thread that reads a socket with it before joining that thread: God of War:
+ * Ascension's SAM transport aborts its reader's blocking recv, then joins the reader on the way back to the lobby.
+ * Unresolved, the reader slept on in recv and the join never came back (issue #72). */
+int32_t sys_net_abort_socket(int32_t s, int32_t flags)
+{
+    (void)flags;
+    if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+#ifdef _WIN32
+    InterlockedIncrement(&s_sockets[s].aborts);
+#else
+    __atomic_add_fetch(&s_sockets[s].aborts, 1, __ATOMIC_SEQ_CST);
+#endif
+    printf("[sys_net] abort_socket(%d, flags 0x%X): %ld call(s) waiting on it\n", s, (unsigned)flags, s_sockets[s].waiting);
+    return 0;
+}
+
+/* A blocking call's wait for its socket, in pieces of 50 ms so sys_net_abort_socket can end it: 1 when it did
+ * (the call fails with EINTR), 0 when the socket is ready, has an error, or the call is not to wait at all. */
+static int wait_abortable(int32_t s, int32_t flags, short ev)
+{
+    if ((flags & SYS_NET_MSG_DONTWAIT) || s_sockets[s].nonblocking) return 0;
+    const long aborts = s_sockets[s].aborts;
+    int r = 0;
+#ifdef _WIN32
+    InterlockedIncrement(&s_sockets[s].waiting);
+#else
+    __atomic_add_fetch(&s_sockets[s].waiting, 1, __ATOMIC_SEQ_CST);
+#endif
+    for (;;) {
+        if ((ev & POLLIN) && relayed_pending(s)) break;
+        host_pollfd p;
+        p.fd = s_sockets[s].host_fd;
+        p.events = ev;
+        p.revents = 0;
+        const int ready = host_poll(&p, 1, 50);
+        if (!valid_socket(s)) break;             /* closed meanwhile: the call itself says so */
+        /* The abort first, even with a packet in: the peer's next one came in the same 50 ms, the read took it, and
+         * the reader went back to wait with the abort gone (#72). lv2 ends the wait either way. */
+        if (s_sockets[s].aborts != aborts) { r = 1; break; }
+        if (ready != 0) break;
+    }
+#ifdef _WIN32
+    InterlockedDecrement(&s_sockets[s].waiting);
+#else
+    __atomic_sub_fetch(&s_sockets[s].waiting, 1, __ATOMIC_SEQ_CST);
+#endif
+    return r;
+}
+
 int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addrlen)
 {
     (void)addrlen;
@@ -479,6 +531,7 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
 
     host_socket_t fd = HOST_INVALID_SOCKET;
+    const long aborts = s_sockets[s].aborts;
     if (s_sockets[s].p2p && s_sockets[s].stream && !s_sockets[s].nonblocking) {
         /* A blocking accept on the P2P listener: a stream through the relay
          * never reaches the host listener, so wait for either. Simpsons
@@ -488,8 +541,10 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
             p.fd = s_sockets[s].host_fd;
             p.events = POLLIN;
             p.revents = 0;
-            if (host_poll(&p, 1, 100) != 0) break;   /* a direct connection, or an error */
+            const int ready = host_poll(&p, 1, 100);
             if (!valid_socket(s)) return fail(SYS_NET_EBADF);
+            if (s_sockets[s].aborts != aborts) return fail(SYS_NET_EINTR);
+            if (ready != 0) break;   /* a direct connection, or an error */
         }
     }
     if (relayed_pending(s)) {
@@ -513,8 +568,10 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
         if (fd != HOST_INVALID_SOCKET) set_nonblocking(fd, s_sockets[s].nonblocking);
     }
     if (fd == HOST_INVALID_SOCKET) {
+        if (wait_abortable(s, 0, POLLIN)) return fail(SYS_NET_EINTR);
         fd = accept(s_sockets[s].host_fd, (struct sockaddr*)&a, &len);
         if (fd == HOST_INVALID_SOCKET) return host_fail();
+        set_nonblocking(fd, s_sockets[s].nonblocking);   /* Winsock does this itself, POSIX accept does not */
     }
 
     int slot = alloc_slot(fd);
@@ -524,6 +581,7 @@ int32_t sys_net_bnet_accept(int32_t s, sys_net_sockaddr* addr, uint32_t* addrlen
     }
     s_sockets[slot].p2p = s_sockets[s].p2p;
     s_sockets[slot].stream = 1;
+    s_sockets[slot].nonblocking = s_sockets[s].nonblocking;   /* the host socket was given the listener's mode above */
     if (net_trace()) printf("[sys_net] accept(%d) -> %d\n", s, slot);
     s_sockets[slot].vport = s_sockets[s].vport;
     write_sockaddr(EA(addr), EA(addrlen), &a);
@@ -666,6 +724,7 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+    if (wait_abortable(s, flags, POLLIN)) return fail(SYS_NET_EINTR);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
     if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
@@ -683,6 +742,7 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
      * the title only ever sees its own traffic. */
     do {
         if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
+        if (wait_abortable(s, flags, POLLIN)) return fail(SYS_NET_EINTR);
         memset(&a, 0, sizeof(a));
         alen = sizeof(a);
         n = recvfrom(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len,
@@ -873,7 +933,18 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
     if (nval || relayed) timeout_ms = 0;
     if (nh == 0) { sleep_ms(timeout_ms); return nval; }
 
-    int r = host_poll(hp, (unsigned)nh, timeout_ms);
+    /* In pieces of 50 ms, so sys_net_abort_socket on any of the sockets ends the wait (EINTR). */
+    long aborts[NET_POLL_MAX];
+    for (int k = 0; k < nh; k++) aborts[k] = s_sockets[gfd[map[k]]].aborts;
+    int r, left = timeout_ms;
+    for (;;) {
+        const int piece = (left < 0 || left > 50) ? 50 : left;
+        r = host_poll(hp, (unsigned)nh, piece);
+        for (int k = 0; k < nh; k++)   /* the abort first, as in wait_abortable */
+            if (valid_socket(gfd[map[k]]) && s_sockets[gfd[map[k]]].aborts != aborts[k]) return fail(SYS_NET_EINTR);
+        if (r != 0) break;
+        if (left >= 0 && (left -= piece) <= 0) break;
+    }
     if (r == HOST_SOCKET_ERROR) return host_fail();
 
     int ready = nval;
@@ -1082,6 +1153,7 @@ uint32_t sys_net_errno_loc(void)
 
 static void h_socket(ppu_context* ctx)      { RET_S(sys_net_bnet_socket(S32(3), S32(4), S32(5))); }
 static void h_close(ppu_context* ctx)       { RET_S(sys_net_bnet_close(S32(3))); }
+static void h_abort_socket(ppu_context* ctx) { RET_S(sys_net_abort_socket(S32(3), S32(4))); }
 static void h_bind(ppu_context* ctx)        { RET_S(sys_net_bnet_bind(S32(3), PTR(4), R32(5))); }
 static void h_listen(ppu_context* ctx)      { RET_S(sys_net_bnet_listen(S32(3), S32(4))); }
 static void h_accept(ppu_context* ctx)      { RET_S(sys_net_bnet_accept(S32(3), PTR(4), PTR(5))); }
@@ -1130,6 +1202,7 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
         { "sys_net_finalize_network", h_finalize },
         { "sys_net_free_thread_context", h_ok },
         { "sys_net_abort_resolver", h_ok },
+        { "sys_net_abort_socket", h_abort_socket },
     };
     s_alloc = guest_alloc;
     net_startup();

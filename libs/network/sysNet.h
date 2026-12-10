@@ -28,6 +28,7 @@ extern "C" {
  * cell _sys_net_errno_loc points at. A failing call also returns them in-band
  * as 0x80010200 | errno (0x80010223 for EWOULDBLOCK), which titles compare
  * against directly. */
+#define SYS_NET_EINTR               4
 #define SYS_NET_EBADF               9
 #define SYS_NET_ENOMEM              12
 #define SYS_NET_EFAULT              14
@@ -155,6 +156,7 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
                               sys_net_sockaddr* from, uint32_t* fromlen);
 int32_t sys_net_bnet_shutdown(int32_t s, int32_t how);
 int32_t sys_net_bnet_close(int32_t s);
+int32_t sys_net_abort_socket(int32_t s, int32_t flags);
 
 /* Socket options */
 int32_t sys_net_bnet_setsockopt(int32_t s, int32_t level, int32_t optname,

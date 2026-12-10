@@ -66,6 +66,26 @@ static void* late_sink(void* u) { (void)u; usleep(200 * 1000); s_sink(s_late.fd,
 static void start_late_sink(void) { pthread_t t; pthread_create(&t, NULL, late_sink, NULL); pthread_detach(t); }
 #endif
 
+/* Aborts a socket from another thread 200 ms on, the way a title stops the thread that sits in a blocking read
+ * on it before joining that thread. */
+/* With s_abort_from set, a packet from that socket follows the abort at once: the peer's next packet in the same
+ * wait, which must not win over the abort. */
+static int32_t s_abort_fd, s_abort_from = -1;
+static uint32_t s_abort_to;
+static void late_abort_run(void)
+{
+    sys_net_abort_socket(s_abort_fd, 0);
+    if (s_abort_from >= 0) sys_net_bnet_sendto(s_abort_from, (const void*)(uintptr_t)0x6000, 4,  0,
+                                               (const sys_net_sockaddr*)(uintptr_t)s_abort_to, 16);
+}
+#ifdef _WIN32
+static DWORD WINAPI late_abort(LPVOID u) { (void)u; Sleep(200); late_abort_run(); return 0; }
+static void start_late_abort(int32_t s) { s_abort_fd = s; CloseHandle(CreateThread(NULL, 0, late_abort, NULL, 0, NULL)); }
+#else
+static void* late_abort(void* u) { (void)u; usleep(200 * 1000); late_abort_run(); return NULL; }
+static void start_late_abort(int32_t s) { s_abort_fd = s; pthread_t t; pthread_create(&t, NULL, late_abort, NULL); pthread_detach(t); }
+#endif
+
 static unsigned int bump_alloc(unsigned int size, unsigned int align)
 {
     static unsigned int top = 0x80000;
@@ -361,6 +381,39 @@ int main(void)
     }
     assert(C1("socketclose", in) == 0 && C1("socketclose", out) == 0);
     assert(C1("socketclose", l2) == 0 && C1("socketclose", l1) == 0);
+
+    /* sys_net_abort_socket ends a blocking recvfrom, recv, select or accept on the socket with EINTR (4), and the
+     * socket still works after. */
+    {
+        int32_t u = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+        put_sockaddr(ADDR_A, LOOP, 0);
+        assert(C3("bind", u, ADDR_A, 16) == 0);
+        start_late_abort(u);
+        assert((uint32_t)call("recvfrom", u, BUF, 64, 0, 0, 0) == 0x80010204u && errno_cell() == SYS_NET_EINTR);
+        start_late_abort(u);
+        assert((uint32_t)call("recv", u, BUF, 64, 0, 0, 0) == 0x80010204u && errno_cell() == SYS_NET_EINTR);
+        memset(vm_base + RSET, 0, 128);
+        vm_write32(RSET + (uint32_t)u / 32 * 4, 1u << (u % 32));
+        start_late_abort(u);
+        assert((uint32_t)C5("socketselect", u + 1, RSET, 0, 0, 0) == 0x80010204u);
+        start_late_abort(l);
+        assert((uint32_t)C3("accept", l, ADDR_B, LEN) == 0x80010204u && errno_cell() == SYS_NET_EINTR);
+        vm_write32(LEN, 16);
+        assert(C3("getsockname", u, ADDR_A, LEN) == 0);
+        /* A packet right behind the abort: still EINTR, and the packet waits for the next read. */
+        memcpy(vm_base + 0x6000, "late", 4);
+        memcpy(vm_base + 0x6100, vm_base + ADDR_A, 16);
+        s_abort_from = b;
+        s_abort_to = 0x6100;
+        start_late_abort(u);
+        assert((uint32_t)call("recvfrom", u, BUF, 64, 0, 0, 0) == 0x80010204u && errno_cell() == SYS_NET_EINTR);
+        s_abort_from = -1;
+        assert(call("recvfrom", u, BUF, 64, 0, 0, 0) == 4 && !memcmp(vm_base + BUF, "late", 4));
+        memcpy(vm_base + BUF, "after", 5);
+        assert(call("sendto", b, BUF, 5, 0, ADDR_A, 16) == 5);
+        assert(call("recvfrom", u, BUF, 64, 0, 0, 0) == 5);   /* blocking, and data waits */
+        assert(C1("socketclose", u) == 0);
+    }
 
     /* A bad fd is EBADF (9), and closing works. */
     assert((uint32_t)C1("socketclose", 99) == 0x80010209u && errno_cell() == SYS_NET_EBADF);

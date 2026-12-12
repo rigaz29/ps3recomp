@@ -92,6 +92,8 @@ if(WIN32)
     list(APPEND HLE_SOURCES "${SL_SOURCE}")
     set_source_files_properties("${SL_SOURCE}" PROPERTIES
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/streamline/include")
+    # AMD Anti-Lag 2 (graphics.anti_lag): the SDK's one header, third_party/antilag2 (MIT).
+    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_al2.cpp")
 endif()
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).

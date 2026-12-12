@@ -65,6 +65,7 @@
 #include "rsx_dlss.h"
 #endif
 #include "rsx_sl.h"
+#include "rsx_al2.h"
 
 /* Link libraries */
 #pragma comment(lib, "d3d12.lib")
@@ -4263,6 +4264,8 @@ static int init_d3d12(u32 width, u32 height)
             }
         }
     }
+    /* graphics.anti_lag: AMD Anti-Lag 2 (rsx_al2.h), on a Radeon GPU; with FSR frame generation too. */
+    rsx_al2_start(s_d3d.device, s_gpu_vendor, ps3_settings_str("graphics", "anti_lag", "D3D12_ANTI_LAG", "off"));
 
     /* Create swap chain, at the view's size: the display targets are scaled
      * into it (present_to_backbuffer), not stretched by DXGI. */
@@ -4334,6 +4337,11 @@ static int init_d3d12(u32 width, u32 height)
             extern void (*g_gcm_flip_release_hook)(int after);
             g_gcm_flip_release_hook = rsx_sl_flip_release;
         }
+    }
+    if (rsx_al2_on()) {
+        /* Reflex is NVIDIA's and Anti-Lag 2 AMD's: one GPU has only one of them. */
+        extern void (*g_gcm_flip_release_hook)(int after);
+        if (!g_gcm_flip_release_hook) g_gcm_flip_release_hook = rsx_al2_flip_release;
     }
 
     hdr_start();
@@ -6043,7 +6051,7 @@ static void ovs_lines(char line[OVS_LINES][96])
     else fg[0] = 0;
     snprintf(line[2], sizeof line[2], "Upscaler: %s%s | Anti-aliasing: %s", up, fg,
              s_up.dlss ? "DLSS" : s_up.want ? "FSR" : s_d3d.aa_on ? "SMAA" : ovs_mlaa() ? "MLAA" : "Off");
-    const char* rx = rsx_sl_label();
+    const char* rx = rsx_sl_label()[0] ? rsx_sl_label() : rsx_al2_label();
     snprintf(line[3], sizeof line[3], "%u x %u -> %u x %u%s%s", s_d3d.pw, s_d3d.ph, s_d3d.bb_w, s_d3d.bb_h,
              rx[0] ? " | " : "", rx);
 }
@@ -19416,6 +19424,7 @@ skip_dump_consider: ;
         if (rsx_census_secs()) rsx_census_present();
         rsx_sl_marker(RSX_SL_SUBMIT_END);
         rsx_sl_marker(RSX_SL_PRESENT_START);
+        rsx_al2_present(s_d3d.swap_chain, s_fg_mode == 2 && !s_fg_dlssg);
         if (!d3d12_vsync_off())
             phr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         else
@@ -22937,7 +22946,8 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
     { extern void (*g_gcm_flip_release_hook)(int after);
       g_gcm_flip_release_hook = NULL;
-      rsx_sl_shutdown(); }   /* before the device, as Streamline asks */
+      rsx_sl_shutdown();     /* before the device, as Streamline asks */
+      rsx_al2_shutdown(); }
     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
 

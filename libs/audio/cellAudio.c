@@ -182,6 +182,9 @@ static thread_t      s_mix_thread;
 static int           s_mix_thread_live = 0;
 #endif
 static mutex_t       s_audio_mutex;
+/* The audio engine's period (GetDevicePeriod's default), what the device takes from the queue at a time: a late
+ * block's wait keeps the queue above it. */
+static double        s_engine_ms = 10.0;
 
 /* Output mix buffer: one block, interleaved in the output's s_out_ch channels (2, 6 or 8; audio_mix.h's order).
  * Only the mixing thread changes s_out_ch, between blocks, when it opens a device. */
@@ -458,6 +461,7 @@ static void wasapi_report_latency(void)
     char latency[32] = "unknown", per[64] = "unknown", queue[48] = "paced on the device's room";
     if (has_lat) snprintf(latency, sizeof latency, "%.1f ms", lat / 10000.0);
     if (has_per) snprintf(per, sizeof per, "%.1f ms (%.1f ms at least)", def / 10000.0, least / 10000.0);
+    if (has_per && def > 0) s_engine_ms = def / 10000.0;
     if (pace) snprintf(queue, sizeof queue, "kept near %d ms", pace);
     fprintf(stderr, "[cellAudio] the way out: the queue %s, the engine's period %s, the stream's latency %s as "
                     "Windows gives it; what the device adds after that Windows does not say%c", queue, per, latency, 10);
@@ -748,6 +752,8 @@ static void audio_ring_note(int p, const AudioPortSlot* port, const float* src, 
  * one's totals. Kinds: 0 running, 1 waiting for a worker, 2 not asked for, 3 not known. */
 static unsigned s_gap_n, s_gap_blocks, s_gap_kind[4], s_gap_run_max_us;
 static unsigned long long s_gap_tot, s_gap_tot_blocks, s_gap_tot_kind[4];
+/* Whether the block last read from each port had sound: the next one, all zero, is late (audio_late_block). */
+static u8 s_gap_had_data[CELL_AUDIO_PORT_MAX];
 
 static int audio_spu_wid(void)
 {
@@ -760,6 +766,7 @@ static void audio_gap_note(int p, const float* src, u32 nch)
 {
     static u32 zrun[CELL_AUDIO_PORT_MAX], run_us[CELL_AUDIO_PORT_MAX];
     static u8 sound[CELL_AUDIO_PORT_MAX], kind[CELL_AUDIO_PORT_MAX];
+    s_gap_had_data[p] = 0;
     if (!audio_block_has_data(src, nch)) {
         if (sound[p] && zrun[p] == 0) {   /* the first silent block: what the audio's SPU work is doing now */
             extern int spurs_wid_now(u32 wid, u32* running_us, int* asked);
@@ -784,6 +791,7 @@ static void audio_gap_note(int p, const float* src, u32 nch)
     }
     zrun[p] = 0;
     sound[p] = 1;
+    s_gap_had_data[p] = 1;
 }
 
 static int audio_rate_on(void)
@@ -948,6 +956,82 @@ static void audio_sleep_until(long long due, long long freq)
     Sleep(1);
 }
 
+/* A late block (AUDIO_LATE_WAIT, on by default; 0 turns it off). The title fills each port's ring a few blocks
+ * ahead of the read index, and when its audio work on the SPUs runs late (a busy CPU, few cores) the block due is
+ * still empty when the mixer takes it, and plays as a gap. When the block before it had sound and this one is all
+ * zero, the mixer waits for it, in 0.5 ms steps, while the device queue keeps more than the engine's period and a
+ * millisecond; the clock then takes the next block at once, so the rate stays the same. The start of a real silence
+ * costs one such wait. A gap (silence that sound follows within AUDIO_GAP_MAX blocks), or a wait that used more
+ * than half the queue's room, raises the queue a block (5.33 ms), to AUDIO_PACE_MAX_MS at most (31 by default):
+ * more room for the next wait, at the cost of delay. 10 s without either lowers it a block, back to AUDIO_PACE_MS
+ * (Ascension-R #31: 30 ms always on put the impacts audibly behind the picture). */
+static int audio_late_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("AUDIO_LATE_WAIT"); on = e ? atoi(e) != 0 : 1; }
+    return on;
+}
+
+/* The queue's blocks above AUDIO_PACE_MS it may grow by. */
+static int audio_pace_extra_max(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char* e = getenv("AUDIO_PACE_MAX_MS");
+        const int max_ms = e ? atoi(e) : 31;
+        n = max_ms > audio_pace_ms() ? (int)((max_ms - audio_pace_ms()) * (CELL_AUDIO_SAMPLE_RATE / 1000) /
+                                             CELL_AUDIO_BLOCK_SAMPLES) : 0;
+    }
+    return n;
+}
+
+/* A port whose last block had sound has the block due all zero. */
+static int audio_late_block(void)
+{
+    int late = 0;
+    mutex_lock(&s_audio_mutex);
+    for (int p = 0; p < CELL_AUDIO_PORT_MAX && !late; p++) {
+        const AudioPortSlot* port = &s_ports[p];
+        if (!port->in_use || !port->running || !port->buffer || !s_gap_had_data[p]) continue;
+        const u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
+        if (!nblock) continue;
+        late = !audio_block_has_data(port->buffer + (u32)(port->read_index % nblock) * CELL_AUDIO_BLOCK_SAMPLES * nch,
+                                     nch);
+    }
+    mutex_unlock(&s_audio_mutex);
+    return late;
+}
+
+/* The late blocks waited for: in the last 5 s, and since the start. */
+static unsigned s_late_n, s_late_came;
+static double s_late_max_ms;
+static unsigned long long s_late_tot, s_late_tot_came;
+
+/* Wait for a late block while the queue (queued_frames) has room for it. 1 when the wait used more than half of
+ * that room, so the queue should grow. */
+static int audio_late_wait(UINT32 queued_frames, long long freq)
+{
+    const double room_ms = (double)queued_frames * 1000.0 / CELL_AUDIO_SAMPLE_RATE - (s_engine_ms + 1.0);
+    if (room_ms < 0.5) return 0;
+    LARGE_INTEGER t0, t;
+    QueryPerformanceCounter(&t0);
+    const long long end = t0.QuadPart + (long long)(room_ms * (double)freq / 1000.0);
+    int came = 0;
+    for (;;) {
+        if (!audio_late_block()) { came = 1; break; }
+        QueryPerformanceCounter(&t);
+        if (t.QuadPart >= end) break;
+        const long long step = t.QuadPart + freq / 2000;
+        audio_sleep_until(step < end ? step : end, freq);
+    }
+    QueryPerformanceCounter(&t);
+    const double ms = (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)freq;
+    s_late_n++;
+    s_late_came += came;
+    if (ms > s_late_max_ms) s_late_max_ms = ms;
+    return came && ms > room_ms / 2;
+}
+
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
@@ -978,6 +1062,9 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     const long long period = qf.QuadPart * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE;
     long long pace_t0 = 0;              /* when block 0 of the paced clock was due */
     unsigned long long pace_k = 0;      /* blocks taken on it */
+    int pace_extra = 0;                 /* blocks the queue has grown by for late blocks (audio_late_wait) */
+    ULONGLONG pace_calm = 0;            /* when it last grew, or last had cause to */
+    UINT32 queued_now = 0;              /* the device queue when the block was taken, in frames */
     if (pace_ms) fprintf(stderr, "[cellAudio] a block every 5.33 ms, device queue kept near %d ms%c", pace_ms, 10);
 #if AUDIO_BACKEND_WASAPI
     /* This thread opens the device again when it changes or is lost: COM for it here. */
@@ -1020,7 +1107,8 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
         if (pace_ms && room >= 0) {
             const UINT32 queued = s_wasapi_buf_frames - (UINT32)room;
-            const UINT32 target = (UINT32)(CELL_AUDIO_SAMPLE_RATE / 1000) * (UINT32)pace_ms;
+            const UINT32 target = (UINT32)(CELL_AUDIO_SAMPLE_RATE / 1000) * (UINT32)pace_ms +
+                                  (UINT32)pace_extra * CELL_AUDIO_BLOCK_SAMPLES;
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             /* The first blocks are due at once, to fill the queue to the target. */
             if (!pace_t0) pace_t0 = now.QuadPart - (long long)(target / CELL_AUDIO_BLOCK_SAMPLES) * period;
@@ -1033,6 +1121,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
              * counter drift apart, and a stall leaves the queue short. */
             if (queued + 2 * CELL_AUDIO_BLOCK_SAMPLES < target) pace_t0 -= period / 4;
             else if (queued > target + 2 * CELL_AUDIO_BLOCK_SAMPLES) pace_t0 += period / 4;
+            queued_now = queued;
         }
 #if AUDIO_BACKEND_WASAPI
         /* Device queue under half a block: it is about to play silence (an
@@ -1060,8 +1149,24 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             if (prev && (now.QuadPart - prev) * 2000 < qf.QuadPart * 3) s_ar_quick++;
             prev = now.QuadPart;
         }
-        /* Mix and submit one block */
-        audio_mix_one_block();
+        /* Mix and submit one block: a late one waited for first, and the queue grown or shrunk for it */
+        {
+            int grow = 0;
+            if (pace_ms && room >= 0 && audio_late_on() && audio_late_block()) grow = audio_late_wait(queued_now, qf.QuadPart);
+            const unsigned gaps = s_gap_n;
+            audio_mix_one_block();
+            if (pace_ms && room >= 0 && audio_late_on()) {
+                const ULONGLONG now = GetTickCount64();
+                if (grow || s_gap_n != gaps) {
+                    pace_calm = now;
+                    if (pace_extra < audio_pace_extra_max()) { pace_extra++; pace_t0 -= period; }
+                } else if (pace_extra > 0 && now - pace_calm >= 10000) {
+                    pace_calm = now;
+                    pace_extra--;
+                    pace_t0 += period;
+                }
+            }
+        }
         /* AUDIO_PEAK=1: report the mixed block's peak amplitude periodically so
          * "is any port producing sound" is answerable (LBP Bink movie audio). */
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
@@ -1130,19 +1235,27 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             if (!g0) { g0 = now; gu0 = g_audio_underruns; }
             if (now - g0 >= 5000) {
                 const unsigned long long u = g_audio_underruns - gu0;
-                if (s_gap_n || u) {
+                if (s_gap_n || u || s_late_n) {
                     s_gap_tot += s_gap_n;
+                    s_late_tot += s_late_n;
+                    s_late_tot_came += s_late_came;
                     s_gap_tot_blocks += s_gap_blocks;
                     for (int k = 0; k < 4; k++) s_gap_tot_kind[k] += s_gap_kind[k];
                     gu_tot += u;
                     fprintf(stderr, "[audio] the last 5 s: %u gaps (%u blocks of silence), %llu underruns; at the gaps "
                                     "the audio's SPU work was running %u (the longest for %.1f ms), waiting for a "
-                                    "worker %u, not asked for %u, not known %u | since the start: %llu gaps (%llu "
-                                    "blocks), %llu underruns, running %llu, waiting %llu, not asked %llu\n",
+                                    "worker %u, not asked for %u, not known %u; late blocks waited for %u (%u came, the "
+                                    "longest wait %.1f ms), the queue %.0f ms | since the start: %llu gaps (%llu "
+                                    "blocks), %llu underruns, running %llu, waiting %llu, not asked %llu, late blocks "
+                                    "waited for %llu (%llu came)\n",
                             s_gap_n, s_gap_blocks, u, s_gap_kind[0], s_gap_run_max_us / 1000.0, s_gap_kind[1],
-                            s_gap_kind[2], s_gap_kind[3], s_gap_tot, s_gap_tot_blocks, gu_tot, s_gap_tot_kind[0],
-                            s_gap_tot_kind[1], s_gap_tot_kind[2]);
+                            s_gap_kind[2], s_gap_kind[3], s_late_n, s_late_came, s_late_max_ms,
+                            pace_ms + pace_extra * 1000.0 * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE,
+                            s_gap_tot, s_gap_tot_blocks, gu_tot, s_gap_tot_kind[0], s_gap_tot_kind[1],
+                            s_gap_tot_kind[2], s_late_tot, s_late_tot_came);
                 }
+                s_late_n = s_late_came = 0;
+                s_late_max_ms = 0;
                 s_gap_n = s_gap_blocks = s_gap_run_max_us = 0;
                 memset(s_gap_kind, 0, sizeof s_gap_kind);
                 g0 = now;

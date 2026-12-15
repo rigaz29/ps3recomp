@@ -484,6 +484,7 @@ struct SpursPmSlot {
      * wakes it alone; the coordinator sleeps on the instance's. */
     CONDITION_VARIABLE cv;
     int boosted;    /* host thread raised for a SPURS_BOOST_WID workload */
+    int mmcss;      /* SPURS_BOOST_MMCSS: the thread joined MMCSS (1), or could not (-1) */
     int lane;       /* SPURS_LANE: which of its workers this is (from 1), 0 for the SPU's own */
     /* SPURS_LONG_RUN_MS: when the run going on began (GetTickCount64, 0 between
      * runs), and whether the long-run check has told of it. */
@@ -2372,6 +2373,32 @@ static int spurs_self_pick_on(void)
  * occupies only its own slot; a later runnable producer can use another slot.
  * Admission and lifecycle state are serialized per instance. Guest execution
  * never runs under that lock, and only a genuine return releases contention. */
+#ifdef _WIN32
+/* SPURS_BOOST_MMCSS=1: a SPURS_LANE worker of a SPURS_BOOST_WID workload (God of War: Ascension's audio, workload 7,
+ * with Steady audio) joins MMCSS's "Audio" task, a priority above every normal thread that the scheduler service
+ * gives back to the others for part of each period; the mixing thread's "Pro Audio" stays above it. Above-normal and
+ * highest priority did not change the fight's gaps on 4 cores (2026-12-07). Only a lane worker: it runs nothing
+ * else. avrt.dll is loaded by hand, as cellAudio does. */
+static void spurs_lane_mmcss(struct SpursPmSlot* slot)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPURS_BOOST_MMCSS"); on = e && atoi(e) != 0; }
+    slot->mmcss = -1;
+    if (!on) return;
+    typedef HANDLE (WINAPI *set_mm_fn)(LPCWSTR, LPDWORD);
+    HMODULE avrt = LoadLibraryW(L"avrt.dll");
+    set_mm_fn set_mm = avrt ? (set_mm_fn)(void*)GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW") : NULL;
+    DWORD task = 0;
+    if (set_mm && set_mm(L"Audio", &task)) {
+        slot->mmcss = 1;
+        fprintf(stderr, "[spurs] SPURS_BOOST_MMCSS: workload %u's worker (SPU %u) in MMCSS Audio\n", slot->wid,
+                slot->spu_num);
+    } else {
+        fprintf(stderr, "[spurs] SPURS_BOOST_MMCSS: MMCSS Audio unavailable (%lu)\n", (unsigned long)GetLastError());
+    }
+}
+#endif
+
 static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
@@ -2402,6 +2429,9 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
             if (d > s_dp_wake_max) s_dp_wake_max = d;
         }
         ReleaseSRWLockExclusive(&si->lock);
+#ifdef _WIN32
+        if (slot->lane && slot->boosted && !slot->mmcss) spurs_lane_mmcss(slot);
+#endif
         const u64 wp_t0 = wid_prof_secs() ? wid_prof_now_ns() : 0;
         const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const u64 ws_t0 = wid_slow_on() ? wid_prof_now_ns() : 0;

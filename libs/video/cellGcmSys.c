@@ -392,6 +392,14 @@ void (*cellGcm_zpass_observer)(int op, u32 a, u32 b);   /* 0 clear; 1 report (va
 static u32 s_zp_ea[ZP_N], s_zp_seq[ZP_N];   /* a report address and its latest report's number */
 static u32 s_zp_tslo[ZP_N];                 /* the time stamp's low word the walker wrote with it */
 static u32 s_zp_next;
+/* cellGcm_zpass_expect: what the report's reader draws with it, the counts by that, and what was seen of each shape. */
+static u32 s_zp_key[ZP_N], s_zp_shape[ZP_N];
+#define ZX_N 8192u
+#define ZX_PROBE 16u
+typedef struct { u32 key, flip, vis, on; } ZxLast;   /* the flips of the last count and of the last one seen; the last not 0 */
+static ZxLast s_zx[ZX_N];
+static ZxLast s_zx_seen[ZX_N];                   /* by the shape's low bits: key the mesh, vis the shape */
+static int s_zx_on;
 /* The walker writes a report (its number, then the guest's words) while the
  * D3D12 backend's render thread (RSX_RENDER_THREAD) may be handing a count
  * back: a count checked against the old report and written after the new
@@ -488,7 +496,58 @@ static u32 gcm_zp_report(u32 value_ea, u32 ts_lo)
     const u32 seq = ++s_zp_next ? s_zp_next : ++s_zp_next;   /* never 0 */
     *s = seq;
     s_zp_tslo[s - s_zp_seq] = ts_lo;
+    s_zp_key[s - s_zp_seq] = 0;
     return seq;
+}
+
+static ZxLast* gcm_zx_slot(u32 key, int add)
+{
+    const u32 h = key * 2654435761u >> 19, now = s_flip_request_count;
+    ZxLast* old = NULL;
+    for (u32 i = 0; i < ZX_PROBE; i++) {
+        ZxLast* e = &s_zx[(h + i) & (ZX_N - 1u)];
+        if (e->key == key) return e;
+        if (!e->key) { old = e; break; }
+        if (!old || now - e->flip > now - old->flip) old = e;
+    }
+    if (!add) return NULL;
+    old->key = key;
+    old->flip = old->vis = now - 0x10000u;
+    old->on = 0;
+    return old;
+}
+
+/* An SPU job is about to read a report for a mesh it draws (key; shape the same for
+ * copies of one mesh; neither 0). On the RSX the count is there by then; here it
+ * comes a frame or two later, and "visible" until then has the job draw what the
+ * title means to leave out. That shows where a title draws two copies of a model in
+ * one place and has the counts leave one of them out. So the counts are kept by mesh
+ * as well, and a report whose count is still out reads 0 when the mesh's counts of
+ * the last flips were 0 and another copy of it was seen (two counts running not 0).
+ * Returns 1 when the report was made to read 0. */
+int cellGcm_zpass_expect(u32 report_ea, u32 key, u32 shape)
+{
+    int hidden = 0;
+    const u32 ea = report_ea + 8u;
+    if (!key || !shape) return 0;
+    s_zx_on = 1;
+    ZP_LOCK();
+    const u32* s = gcm_zp_slot(ea, 0);
+    if (s) {
+        const u32 now = s_flip_request_count, i = (u32)(s - s_zp_seq);
+        s_zp_key[i] = key;
+        s_zp_shape[i] = shape;
+        const ZxLast* e = gcm_zx_slot(key, 0);
+        const ZxLast* o = &s_zx_seen[shape & (ZX_N - 1u)];
+        if (e && now - e->flip <= 4u && now - e->vis > 2u &&
+            o->vis == shape && o->key != key && now - o->flip <= 4u &&
+            vm_read32(ea - 4u) == s_zp_tslo[i] && vm_read32(ea) == 0xFFFFu) {
+            vm_write32(ea, 0u);
+            hidden = 1;
+        }
+    }
+    ZP_UNLOCK();
+    return hidden;
 }
 
 void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
@@ -496,6 +555,20 @@ void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
     ZP_LOCK();
     const u32* s = gcm_zp_slot(value_ea, 0);
     const int current = s && *s == seq;
+    if (s_zx_on && current && s_zp_key[s - s_zp_seq]) {
+        ZxLast* e = gcm_zx_slot(s_zp_key[s - s_zp_seq], 1);
+        e->flip = s_flip_request_count;
+        if (count && e->on) {      /* twice running: a lone one among 0s is noise, and would show the copy for 3 frames */
+            const u32 shape = s_zp_shape[s - s_zp_seq];
+            ZxLast* o = &s_zx_seen[shape & (ZX_N - 1u)];
+            e->vis = e->flip;
+            o->key = e->key;
+            o->vis = shape;
+            o->flip = e->flip;
+        }
+        e->on = count != 0;
+        s_zp_key[s - s_zp_seq] = 0;
+    }
     /* The walker wrote the time stamp (its low word just before the value)
      * and "visible"; anything else there is the title's own. */
     const int intact = current && vm_read32(value_ea - 4u) == s_zp_tslo[s - s_zp_seq] &&

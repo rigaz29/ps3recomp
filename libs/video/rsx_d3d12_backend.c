@@ -537,6 +537,7 @@ static int grow_later(void)
 #define AO_SRV       (DS_SRV_BASE + 2 * MAX_OFF_DS)   /* then ambient occlusion's own target (ao_draw) */
 #define DRAW_SRV_BASE ((AO_SRV + 1 + 31) & ~31)
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * VP_TEX_UNITS)
+static unsigned s_draw_srv = DRAW_SRV_BASE;   /* this batch's windows: the second half every other batch with gpu_overlap */
 
 #define TEX_CSUM_PARTS 8u   /* see tex_changed */
 
@@ -879,6 +880,8 @@ char g_rsx_title_base[128] = "ps3recomp";
  * 1 the walk goes on from render_frame's reset; 2 (on, the default) from the
  * end of the frame, its present included. */
 static int s_rt_mode;
+static int s_ovl;               /* graphics.gpu_overlap, decided once before the view heap is made (ovl_decide) */
+static void ovl_decide(void);
 static void rt_start(void);
 static void rt_stop(void);
 static void rt_publish(void);
@@ -4894,7 +4897,9 @@ static int init_d3d12(u32 width, u32 height)
                 }
             }
             hd.Type  = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            hd.NumDescriptors = SRV_HEAP_SIZE;
+            ovl_decide();
+            const u32 views = SRV_HEAP_SIZE + (s_ovl ? MAX_DRAWS * VP_TEX_UNITS : 0u);   /* the windows twice */
+            hd.NumDescriptors = views;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = s_d3d.device->lpVtbl->CreateDescriptorHeap(
                 s_d3d.device, &hd, &IID_ID3D12DescriptorHeap, (void**)&s_d3d.srv_heap);
@@ -4909,7 +4914,7 @@ static int init_d3d12(u32 width, u32 height)
                 nv.Texture2D.MipLevels = 1;
                 D3D12_CPU_DESCRIPTOR_HANDLE hh;
                 s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &hh);
-                for (int _i = 0; _i < SRV_HEAP_SIZE; _i++) {
+                for (u32 _i = 0; _i < views; _i++) {
                     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, NULL, &nv, hh);
                     hh.ptr += s_d3d.srv_inc;
                 }
@@ -5042,6 +5047,85 @@ static int init_d3d12(u32 width, u32 height)
  * -----------------------------------------------------------------------*/
 
 static void wait_for_gpu_once(void);
+
+/* graphics.gpu_overlap (RSX_GPU_OVERLAP): a batch is recorded while the GPU still runs the one before it. Off, rf_open
+ * waits until the GPU has run all it was given, so the recording and the GPU take turns: in God of War: Ascension's
+ * parasite fight ~14 ms of a ~21 ms frame. On, only the batch before the last has to be done. What that takes:
+ * - move_to_next_frame waits for the batch before the one just submitted. The walk writes the next batch into its
+ *   upload halves (vp_parity), and the next frame index's allocator and texture staging are free.
+ * - What the batch before may still read is let go once it has run (dead_add): targets, textures and their heap
+ *   blocks, staging.
+ * - The draws' view windows (DRAW_SRV_BASE) have a half per parity too.
+ * - ZPASS counts and timestamps are read per batch, once its fence has passed.
+ * Whatever else touches something in place waits for the GPU as before (wait_for_gpu). */
+static u64 s_batch_n;           /* batches submitted */
+static u64 s_batch_fence[8];    /* the last ones' fence values, by number & 7 */
+
+static int batch_done(u64 n)
+{
+    if (n > s_batch_n) return 0;
+    if (s_batch_n - n >= 8) return 1;
+    return s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= s_batch_fence[n & 7];
+}
+/* Until batch n has run, bounded as wait_for_gpu is. ev: the calling thread's. */
+static void batch_wait(u64 n, HANDLE ev)
+{
+    if (!n || batch_done(n)) return;
+    for (int tries = 0; tries < 3 && !batch_done(n); tries++) {
+        s_d3d.fence->lpVtbl->SetEventOnCompletion(s_d3d.fence, s_batch_fence[n & 7], ev);
+        while (!batch_done(n))
+            if (WaitForSingleObject(ev, 2000) == WAIT_TIMEOUT) break;
+    }
+    if (!batch_done(n))
+        printf("[D3D12] batch %llu not done after 6 s, removed=0x%08lX%c", (unsigned long long)n,
+               (unsigned long)s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device), 10);
+}
+
+/* Let go once the batch being recorded, the last that may use it, has run. */
+typedef struct { IUnknown* u; int heap; u64 off, size, n; } GpuDead;
+static GpuDead* s_dead;
+static int s_dead_at, s_dead_n, s_dead_cap;
+static void dead_heap_give(int heap, u64 off, u64 size);
+static void dead_add(void* u, int heap, u64 off, u64 size)
+{
+    if (!u && !heap) return;
+    if (s_dead_n == s_dead_cap) {
+        const int cap = s_dead_cap ? s_dead_cap * 2 : 256;
+        GpuDead* d = (GpuDead*)realloc(s_dead, (size_t)cap * sizeof *d);
+        if (!d) return;   /* leaked, not freed under the GPU */
+        s_dead = d; s_dead_cap = cap;
+    }
+    GpuDead* e = &s_dead[s_dead_n++];
+    e->u = (IUnknown*)u; e->heap = heap; e->off = off; e->size = size; e->n = s_batch_n + 1;
+}
+static void dead_free(void)
+{
+    while (s_dead_at < s_dead_n && batch_done(s_dead[s_dead_at].n)) {
+        const GpuDead* e = &s_dead[s_dead_at++];
+        if (e->u) e->u->lpVtbl->Release(e->u);
+        if (e->heap) dead_heap_give(e->heap, e->off, e->size);
+    }
+    if (s_dead_at) {
+        memmove(s_dead, s_dead + s_dead_at, (size_t)(s_dead_n - s_dead_at) * sizeof *s_dead);
+        s_dead_n -= s_dead_at;
+        s_dead_at = 0;
+    }
+}
+
+static int rt_mode_wanted(void);
+static void ovl_decide(void)
+{
+    const char* why = NULL;
+    if (!ps3_settings_bool("graphics", "gpu_overlap", "RSX_GPU_OVERLAP", 0)) return;
+    static const char* const envs[] = { "GCM_GUEST_FB", "VTX_LIT_CHECK", "RENDERDOC_DLL", "D3D12_FENCE_REUSE", "RF_IDLE_WAIT" };
+    for (unsigned i = 0; i < sizeof envs / sizeof envs[0]; i++) if (getenv(envs[i])) why = envs[i];
+    if (s_fg_mode) why = "frame generation";       /* its swap chain reads the frame's depth and motion on its own time */
+    if (rt_mode_wanted() == 1) why = "render thread mode 1";   /* the walk goes on before the wait */
+    s_ovl = !why;
+    if (why) printf("[D3D12] recording beside the GPU: off with %s%c", why, 10);
+    else printf("[D3D12] recording beside the GPU: on%c", 10);
+}
+
 /* PERF=1: the frame clock thread's waits for the GPU, by the line that asks. */
 static double s_perf_gpuwait;
 static struct { int line; u32 n; double s; } s_perf_gw[16];
@@ -8126,12 +8210,15 @@ static void present_to_backbuffer(u32 fi)
 static double s_rf_last_submit;   /* RF_WAITLOG: when the last batch was submitted */
 static void zq_submitted(u32 fi, u64 fence);   /* the ZPASS block, below */
 static void mwb_submitted(u32 fi, u64 fence);  /* main-memory surfaces, below it */
+static void zq_poll(void);
+static void mwb_poll(void);
 static void move_to_next_frame(void)
 {
     s_rf_last_submit = perf_now();
     u64 current_fence = s_d3d.fence_values[s_d3d.frame_index];
     s_d3d.cmd_queue->lpVtbl->Signal(s_d3d.cmd_queue, s_d3d.fence, current_fence);
     s_fence_last = current_fence;
+    s_batch_fence[++s_batch_n & 7] = current_fence;
     zq_submitted(s_d3d.frame_index, current_fence);
     mwb_submitted(s_d3d.frame_index, current_fence);
 
@@ -8152,6 +8239,15 @@ static void move_to_next_frame(void)
     }
 
     s_d3d.fence_values[s_d3d.frame_index] = current_fence + 1;
+    if (s_ovl) {
+        const double w0 = perf_now();
+        batch_wait(s_batch_n - 1, s_d3d.fence_event);
+        const double w = perf_now() - w0;
+        s_hl_gpuwait_s += w;
+        s_perf_gpuwait += w;
+        zq_poll();
+        mwb_poll();
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -12572,6 +12668,13 @@ static DXGI_FORMAT tex_pic_dxgi(u32 form)
 static u32 s_srvq_gen = 1;
 static void srvq_forget(ID3D12Resource* res);
 static void srvq_forget_slot(int ts);
+static void dead_heap_give(int heap, u64 off, u64 size) { tex_heap_give(&s_theap[heap - 1], off, size); }
+static void tex_free(ID3D12Resource* res, int heap, u64 off, u64 size)
+{
+    if (s_ovl) { dead_add(res, heap, off, size); return; }   /* the batch before may still draw with it */
+    if (res) res->lpVtbl->Release(res);
+    if (heap) dead_heap_give(heap, off, size);
+}
 static void vp_tex_drop(VPTexSlot* t)
 {
     t->srv_n = 0;
@@ -12581,22 +12684,22 @@ static void vp_tex_drop(VPTexSlot* t)
         const int last = --p->refs <= 0;
         srvq_forget_slot((int)(t - s_d3d.vp_tex));
         if (last) srvq_forget(p->res);
-        if (t->res) { t->res->lpVtbl->Release(t->res); t->res = NULL; }
+        tex_free(t->res, last ? p->heap : 0, p->hoff, p->hsize);
+        t->res = NULL;
         if (last) {
-            if (p->heap) tex_heap_give(&s_theap[p->heap - 1], p->hoff, p->hsize);
             s_tex_bytes -= p->bytes;
             memset(p, 0, sizeof *p);
         }
         t->pic = 0;
         t->heap = 0;
-        if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
+        tex_free(t->up, 0, 0, 0); t->up = NULL;
         s_tex_bytes -= t->bytes; t->bytes = 0;
         return;
     }
     if (t->res) srvq_forget(t->res);
-    if (t->res) { t->res->lpVtbl->Release(t->res); t->res = NULL; }
-    if (t->heap) { tex_heap_give(&s_theap[t->heap - 1], t->hoff, t->hsize); t->heap = 0; }
-    if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
+    tex_free(t->res, t->heap, t->hoff, t->hsize);
+    t->res = NULL; t->heap = 0;
+    tex_free(t->up, 0, 0, 0); t->up = NULL;
     s_tex_bytes -= t->bytes; t->bytes = 0;
 }
 
@@ -13704,6 +13807,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             break;
         }
     }
+    if (t->up && s_ovl) {
+        dead_add(t->up, 0, 0, 0);
+        t->up = NULL;
+    }
     if (t->up && s_tex_staging_n < (int)(sizeof s_tex_staging / sizeof s_tex_staging[0])) {
         s_tex_staging[s_tex_staging_n++] = t->up;   /* the copy above reads it */
         t->up = NULL;
@@ -14496,6 +14603,7 @@ static void rf_release(void* p)
 {
     IUnknown* u = (IUnknown*)p;
     if (!u) return;
+    if (s_ovl) { dead_add(u, 0, 0, 0); return; }
     if (s_rf.open) {
         if (s_rf_dead_n < (int)(sizeof s_rf_dead / sizeof s_rf_dead[0])) { s_rf_dead[s_rf_dead_n++] = u; return; }
         static int _n = 0;
@@ -15063,7 +15171,7 @@ static void srvq_begin(u32 d)
         s_srvq_keys[u].cube = 0;
         s_srvq_keys[u].ts = -1;
     }
-    s_srvq_base = DRAW_SRV_BASE + d * VP_TEX_UNITS;
+    s_srvq_base = s_draw_srv + d * VP_TEX_UNITS;
     s_srvq_on = 1;
 }
 /* A texture slot's resource released while a draw's views are being
@@ -15128,7 +15236,7 @@ static void srvq_commit(D3D12DrawRecord* dr, u32 d)
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &wbase);
     for (int u = 0; u < VP_TEX_UNITS; u++) {
         const SrvKey* k = &s_srvq_keys[u];
-        const u32 slot = DRAW_SRV_BASE + d * VP_TEX_UNITS + (u32)u;
+        const u32 slot = s_draw_srv + d * VP_TEX_UNITS + (u32)u;
         const int null_view = !k->res && k->fmt == (u32)DXGI_FORMAT_R8G8B8A8_UNORM &&
                               k->mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING && !k->cube;
         if (cache && (null_view || (k->ts >= 0 && k->res && s_d3d.vp_tex[k->ts].res == k->res))) {
@@ -16938,6 +17046,7 @@ static ID3D12QueryHeap* s_gts_heap;
 static ID3D12Resource* s_gts_rb;
 static u64 s_gts_freq;
 static int s_gts_slot = -1, s_gts_marked;
+static u64 s_gts_batch[FRAME_COUNT];     /* gpu_overlap: the batch whose timestamps index fi holds, 0 = read */
 /* And one at every render target change of the draw pass: a frame whose draws
  * took over 50 ms on the GPU prints its longest passes. */
 #define GPS_MAX 256
@@ -17025,6 +17134,7 @@ static void gts_resolve(void)
     s_d3d.cmd_list->lpVtbl->ResolveQueryData(s_d3d.cmd_list, s_gts_heap, D3D12_QUERY_TYPE_TIMESTAMP, base, 4,
                                              s_gts_rb, (UINT64)base * 8);
     s_gts_slot = (int)s_rf.fi;
+    s_gts_batch[s_rf.fi] = s_batch_n + 1;
     s_gts_marked = 0;
     s_gps_rd_slot = -1;
     if (s_gps_heap && s_gps_n[s_rf.fi] >= 2) {
@@ -17037,7 +17147,21 @@ static void gts_resolve(void)
 }
 static void gts_read(void)
 {
-    if (!gts_on() || s_gts_slot < 0) return;
+    if (!gts_on()) return;
+    if (s_ovl) {   /* the newest batch that has run */
+        u64 best = 0;
+        s_gts_slot = -1;
+        for (int i = 0; i < FRAME_COUNT; i++)
+            if (s_gts_batch[i] && batch_done(s_gts_batch[i])) {
+                if (s_gts_batch[i] > best) { best = s_gts_batch[i]; s_gts_slot = i; }
+                s_gts_batch[i] = 0;
+            }
+        if (s_gts_slot >= 0) {
+            s_gps_rd_n = s_gps_n[s_gts_slot];
+            s_gps_rd_slot = s_gps_heap && s_gps_rd_n >= 2 ? s_gts_slot : -1;
+        }
+    }
+    if (s_gts_slot < 0) return;
     void* p = NULL;
     D3D12_RANGE rr = { (SIZE_T)s_gts_slot * 32, (SIZE_T)s_gts_slot * 32 + 32 };
     if (FAILED(s_gts_rb->lpVtbl->Map(s_gts_rb, 0, &rr, &p)) || !p) return;
@@ -17256,11 +17380,13 @@ static void zq_poll(void)
         if (s_zq_resolved[fi] && s_zq_fence[fi] && done >= s_zq_fence[fi])
             zq_deliver(fi);
 }
-/* After the wait for the GPU: every batch submitted has run. */
+/* After the wait for the GPU: every batch submitted has run, but for the last with gpu_overlap. */
 static void zq_read(void)
 {
     if (!zq_on()) return;
+    const u64 ran = s_ovl ? s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) : ~0ull;
     for (u32 fi = 0; fi < FRAME_COUNT; fi++) {
+        if (s_zq_resolved[fi] && s_zq_fence[fi] > ran) continue;   /* zq_poll hands it on */
         /* A list reset without being submitted took its queries with it. */
         if (!s_zq_resolved[fi]) { s_zq_nrep[fi] = 0; s_zq_n[fi] = 0; s_zq_fence[fi] = 0; continue; }
         zq_deliver(fi);
@@ -17459,10 +17585,20 @@ static void mwb_poll(void)
 }
 
 static int s_rf_open_ahead;   /* RF_WAITLOG: rf_open called by record-ahead */
+/* The legacy atlas is made again by this rf_open, for the legacy records only.
+ * Not when the render thread opens a batch ahead (RSX_RENDER_THREAD): the walk
+ * is binding its textures meanwhile, and a batch recorded ahead has no legacy
+ * records. */
+static int atlas_due(void)
+{
+    return !(s_rt_mode > 0 && s_rf_open_ahead) &&
+           s_d3d.tex_bound && (!s_d3d.tex_ready || s_d3d.tex_dirty) && s_d3d.srv_heap && s_d3d.pipeline_state_tex;
+}
 static void rf_open(void)
 {
     u32 fi = s_d3d.frame_index;
     s_rf.fi = fi;
+    if (s_ovl) s_draw_srv = DRAW_SRV_BASE + (u32)s_d3d.vp_parity * MAX_DRAWS * VP_TEX_UNITS;
 
     /* Drain the GPU before touching shared upload resources (vp_vb vertices,
      * vp_cb constants, per-frame texture staging): the previous frame's draws
@@ -17475,11 +17611,14 @@ static void rf_open(void)
      * wait is skipped. Its own signal took 3-17 ms there in God of War:
      * Ascension's first level (~10 ms a frame, with the drain stopped behind
      * it), though the batch before had finished. RF_IDLE_WAIT=1 waits anyway. */
+    const int atlas = atlas_due();
     { const double t0 = perf_now();
       const u64 done0 = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
       static int idle_wait = -1;
       if (idle_wait < 0) { const char* e = getenv("RF_IDLE_WAIT"); idle_wait = e ? atoi(e) != 0 : 0; }
-      if (idle_wait || done0 < s_fence_last)
+      if (s_ovl && !atlas)
+          batch_wait(s_batch_n ? s_batch_n - 1 : 0, s_d3d.fence_event);   /* move_to_next_frame has: no wait */
+      else if (idle_wait || done0 < s_fence_last)
           wait_for_gpu();
       s_hl_gpuwait_s += perf_now() - t0;
       vpass_check_read();     /* the last batch has run: its lit copies against the SPU's */
@@ -17495,6 +17634,7 @@ static void rf_open(void)
     gts_read();
     zq_read();
     mwb_poll();
+    dead_free();
     rf_release_dead();   /* the batch that last referenced them has run */
     ort_bits_rebuild();  /* the offsets of slots made anew since drop out of off_rt_find's bits */
     vp_tex_release_staging();
@@ -17547,11 +17687,7 @@ static void rf_open(void)
      * added after frame 1 sampling stale texels -> torn text. The backend is
      * synchronous (wait_for_gpu each frame), so recreating the resource per
      * dirty frame is safe. */
-    /* The legacy atlas, for the legacy records only. Not when the render
-     * thread opens a batch ahead (RSX_RENDER_THREAD): the walk is binding its
-     * textures meanwhile, and a batch recorded ahead has no legacy records. */
-    if (!(s_rt_mode > 0 && s_rf_open_ahead) &&
-        s_d3d.tex_bound && (!s_d3d.tex_ready || s_d3d.tex_dirty) && s_d3d.srv_heap && s_d3d.pipeline_state_tex) {
+    if (atlas) {
         extern uint8_t* vm_base;
         u32 w = s_d3d.tex_w, h = s_d3d.tex_h;
         u32 pitch = (w + 255) & ~255u;   /* D3D12 requires 256-byte row pitch */
@@ -17960,7 +18096,7 @@ static void rf_prepass(u32 from, u32 to)
           } }
         srvq_begin(_d);
         for (int _u = 0; _u < VP_TEX_UNITS; _u++) {
-            u32 wslot = DRAW_SRV_BASE + _d * VP_TEX_UNITS + (u32)_u;
+            u32 wslot = s_draw_srv + _d * VP_TEX_UNITS + (u32)_u;
             dr->tex_rt[_u] = -1;
             if (_u >= 4 && !(fp_units & (1u << _u))) {
                 srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -18809,7 +18945,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                       if (fr && !reuse) { s_fb[rt].inval = dr->l2_inval; s_fb[rt].frame = s_d3d.frame_count; }
                       if (!fr) continue;
                       done_rt = rt;
-                      srv_write(DRAW_SRV_BASE + d * VP_TEX_UNITS + (u32)_u, fr,
+                      srv_write(s_draw_srv + d * VP_TEX_UNITS + (u32)_u, fr,
                                 (DXGI_FORMAT)s_fb[rt].dxgi, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                       { static int _n = 0;
                         if (PS3_LOG_FIRST(_n, 4))
@@ -18824,7 +18960,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     if (rt >= 0 && dr->tex_cv[_u] < 0 && dr->tex_ds[_u] < 0 && s_d3d.off_rt[rt].sub_cur &&
                         s_d3d.off_rt[rt].sub && rt != s_rt_sub_bound) {   /* its twin has the last draw */
                         rt_sub_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        srv_write(DRAW_SRV_BASE + dr->srv_win * VP_TEX_UNITS + (u32)_u, s_d3d.off_rt[rt].sub,
+                        srv_write(s_draw_srv + dr->srv_win * VP_TEX_UNITS + (u32)_u, s_d3d.off_rt[rt].sub,
                                   (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     } else
                     if (rt >= 0 && rt != cur_rt &&
@@ -18837,12 +18973,12 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                         if (dz != cur_z)
                             off_ds_transition(dz, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         else   /* the surface it draws into: not readable here */
-                            srv_write(DRAW_SRV_BASE + dr->srv_win * VP_TEX_UNITS + (u32)_u, NULL,
+                            srv_write(s_draw_srv + dr->srv_win * VP_TEX_UNITS + (u32)_u, NULL,
                                       DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     }
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + dr->srv_win * VP_TEX_UNITS) * s_d3d.srv_inc;
+                gh.ptr += (u64)(s_draw_srv + dr->srv_win * VP_TEX_UNITS) * s_d3d.srv_inc;
                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
                 if (s_d3d.samp_heap) {
                     D3D12_GPU_DESCRIPTOR_HANDLE sb;
@@ -20093,8 +20229,16 @@ static void read_rsx_vertex(const rsx_state* state, u32 vindex, BasicVertex* out
 
 /* Upload `count` sequential vertices [first, first+count). Returns the count
  * actually written (clamped to the remaining per-frame buffer). */
+static void legacy_vb_wait(void)
+{
+    static HANDLE ev;   /* the walk's own */
+    if (!s_ovl || s_d3d.vb_offset) return;
+    if (!ev) ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    batch_wait(s_batch_n, ev);
+}
 static u32 upload_vertices_from_rsx(u32 first, u32 count)
 {
+    legacy_vb_wait();   /* the buffer has no halves: the last batch may be reading it */
     BasicVertex* verts = (BasicVertex*)((u8*)s_d3d.vb_mapped + s_d3d.vb_offset);
     u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);
     if (count > max_verts) count = max_verts;
@@ -20111,6 +20255,7 @@ static u32 upload_vertices_from_rsx(u32 first, u32 count)
  * Returns the number of triangle-list vertices emitted (6 per quad). */
 static u32 upload_quads_from_rsx(u32 first, u32 count)
 {
+    legacy_vb_wait();
     const rsx_state* state = s_d3d.current_rsx_state;
     u32 quads = count / 4;
     u32 max_verts = (MAX_VERTICES * VERTEX_STRIDE - s_d3d.vb_offset) / sizeof(BasicVertex);

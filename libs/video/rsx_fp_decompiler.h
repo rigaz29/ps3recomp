@@ -301,6 +301,11 @@ const char* rsx_fp_opcode_name(u32 opcode);
  * the decompiler on where a program ends. */
 u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes);
 
+/* The colour targets a program was written for, as far as its code says: bit t
+ * for target t. *written: those whose export register it writes at all, which
+ * is what its SV_TARGETs are made from; most of these are plain temps in it. */
+u32 rsx_fp_color_exports(const u8* ucode, u32 max_bytes, u32 ctrl, u32* written);
+
 #ifdef __cplusplus
 }
 #endif

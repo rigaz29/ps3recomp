@@ -506,6 +506,50 @@ static int fp_export_target(u32 index, int half)
     return -1;
 }
 
+/* An export register holds a colour if part of what was last written to it is
+ * never read again: a compiler leaves no dead write, so only the export is left
+ * to read it. In the program's order, whatever the branches. */
+u32 rsx_fp_color_exports(const u8* ucode, u32 max_bytes, u32 ctrl, u32* written)
+{
+    const int half = (ctrl & FP_CTRL_32BIT_EXPORTS) ? 0 : 1;
+    u32 unread[FP_MAX_COLOR_TARGETS] = { 0 }, wrote = 0, live = 0;
+    for (u32 off = 0; off + 16 <= max_bytes; ) {
+        const u32 w0 = rsx_fp_read_word(ucode + off);
+        const u32 w[3] = { rsx_fp_read_word(ucode + off + 4), rsx_fp_read_word(ucode + off + 8),
+                           rsx_fp_read_word(ucode + off + 12) };
+        off += 16;
+        if (!(w[1] & FP_BRANCH)) {
+            if (fp_instruction_has_constant(w[0], w[1], w[2])) off += 16;
+            const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT, mask = (w0 >> FP_OUT_MASK_SHIFT) & 15u;
+            u32 lanes;   /* of a source, before its swizzle */
+            switch (op) {
+            case OP_MOV: case OP_MUL: case OP_ADD: case OP_MAD: case OP_MIN: case OP_MAX: case OP_LRP:
+            case OP_SLT: case OP_SGE: case OP_SLE: case OP_SGT: case OP_SNE: case OP_SEQ:
+            case OP_FRC: case OP_FLR: case OP_DDX: case OP_DDY: case OP_DIV: lanes = mask; break;
+            case OP_RCP: case OP_RSQ: case OP_EX2: case OP_LG2: case OP_COS: case OP_SIN: lanes = 1u; break;
+            case OP_DP2: lanes = 3u; break;
+            case OP_DP3: case OP_NRM: lanes = 7u; break;
+            default: lanes = 15u; break;
+            }
+            for (int s = 0; s < 3; s++) {
+                if ((w[s] & FP_REG_TYPE_MASK) != 0u || ((w[s] & FP_SRC_HALF) ? 1 : 0) != half) continue;
+                const int t = fp_export_target((w[s] & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT, half);
+                for (u32 c = 0; t >= 0 && c < 4; c++)
+                    if ((lanes >> c) & 1u) unread[t] &= ~(1u << ((w[s] >> (FP_SRC_SWZ_SHIFT + 2 * c)) & 3u));
+            }
+            if (!(w0 & FP_OUT_NONE) && ((w0 & FP_OUT_HALF) ? 1 : 0) == half) {
+                const int t = fp_export_target((w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT, half);
+                if (t >= 0) { unread[t] |= mask; wrote |= 1u << t; }
+            }
+        }
+        if (w0 & FP_END) break;
+    }
+    for (u32 t = 0; t < FP_MAX_COLOR_TARGETS; t++)
+        if (unread[t]) live |= 1u << t;
+    if (written) *written = wrote;
+    return live;
+}
+
 int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size)
 {
     return rsx_fp_decompile_ex(ucode, max_bytes, ctrl, 0u, out, out_size);

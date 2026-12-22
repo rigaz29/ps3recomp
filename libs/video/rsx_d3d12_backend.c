@@ -9708,14 +9708,19 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
  * first time a pipeline has it, and keeps the result in a cache of its own,
  * by the program and the root signature, and a pixel program by the number of
  * render targets too (RX 6700 XT, AMD's driver of 2026-12: not by the other
- * stage, the rest of the state or the input layout). One target here: one in
- * eight of God of War: Ascension's is drawn with two, and is left to play.
- * So a pipeline of each program with a small partner, made and let go, is all
+ * stage, the rest of the state or the input layout). So a pipeline of each program with a small partner, made and let go, is all
  * it takes, on as many threads as there are (docs/notes/2026-12-22-driver-
  * cache-warm.md of Ascension-R). The driver writes its cache behind the
  * creates, up to the process's end.
+ *
+ * Every pixel program is made for one target. Its outputs do not say whether
+ * it is drawn with two, as most write the second's register as a temp; its
+ * code does (rsx_fp_color_exports): of the 897 programs a much played cache of
+ * God of War: Ascension had drawn with two, that finds 895, and 56 more in the
+ * 6,300 drawn with one. So those are made for two as well, and those with one
+ * output for none, as in a depth-only pass.
  * -----------------------------------------------------------------------*/
-typedef struct { const u8* p; u32 len; FpbEnt e; } WdJob;   /* a program of the store, or (p NULL) of the .prebuilt file */
+typedef struct { const u8* p; u32 len; FpbEnt e; u32 nrt; } WdJob;   /* a program of the store, or (p NULL) of the .prebuilt file */
 static WdJob* s_wd_jobs;
 static LONG s_wd_n, s_wd_nvs;                   /* the vertex programs first */
 static volatile LONG s_wd_next, s_wd_done, s_wd_failed;
@@ -9747,8 +9752,8 @@ static DWORD WINAPI wd_worker(LPVOID arg)
         pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         pd.SampleMask = UINT_MAX;
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pd.NumRenderTargets = 1;
-        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pd.NumRenderTargets = j->nrt;
+        for (u32 t = 0; t < j->nrt; t++) pd.RTVFormats[t] = DXGI_FORMAT_R8G8B8A8_UNORM;
         pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
         pd.SampleDesc.Count = 1;
         ID3D12PipelineState* pso = NULL;
@@ -9766,7 +9771,46 @@ static DWORD WINAPI wd_worker(LPVOID arg)
     return 0;
 }
 
-int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done, uint32_t total),
+static int fp_dyn_text(const u8* prog, u32 prog_max, u32 fp_ctrl, u32 dshadow, const u8* exp_masks, u32 atest,
+                       u32 fp_addr, char* hlsl, size_t cap, u32* nk_out);
+
+/* The jobs of the pixel programs drawn with two targets, or none: from the title's programs, by the text a draw makes
+ * of each. s_shc_lock and s_fpb_lock held; s_wd_jobs has room for n more. */
+static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl, u32 n)
+{
+    char* text = (char*)malloc(RSX_FP_HLSL_BUFFER_SIZE);
+    u32 cap = 1024;
+    while (cap < n * 2 + 16) cap *= 2;
+    u64* seen = (u64*)calloc(cap, sizeof *seen);   /* programs that differ in their constants have one text */
+    for (u32 i = 0; text && seen && i < n; i++) {
+        const u32 c = ctrl[i] & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT);
+        u32 written = 0;
+        const u32 live = rsx_fp_color_exports(ucode[i], bytes[i], c, &written);
+        const u32 nrt = (live & 2u) ? 2u : !(written & ~1u) ? 0u : 1u;
+        if (nrt == 1u || fp_dyn_text(ucode[i], bytes[i], c, 0, NULL, 0, 0, text, RSX_FP_HLSL_BUFFER_SIZE, NULL) <= 0)
+            continue;
+        const u32 len = (u32)strlen(text);
+        const u64 key = shc_key(text, len, "ps_5_0", shc_flags());
+        const u64 sk = (key ^ (u64)len * 0x9E3779B97F4A7C15ull) | 1u;
+        u32 s = (u32)(sk ^ (sk >> 32)) & (cap - 1);
+        while (seen[s] && seen[s] != sk) s = (s + 1) & (cap - 1);
+        if (seen[s]) continue;
+        seen[s] = sk;
+        const ShProg* p = s_shc_cap ? shc_slot(key, len)->prog : NULL;
+        const FpbEnt* e = s_fpb_cap ? fpb_slot(key, len) : NULL;
+        WdJob* j = &s_wd_jobs[s_wd_n];
+        if (p) { j->p = p->p; j->len = p->len; }
+        else if (e && e->srclen) j->e = *e;
+        else continue;
+        j->nrt = nrt;
+        s_wd_n++;
+    }
+    free(seen);
+    free(text);
+}
+
+int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
+                          uint32_t n, int threads, int (*progress)(uint32_t done, uint32_t total),
                           uint32_t stats[3], char* why, size_t why_len)
 {
     stats[0] = stats[1] = stats[2] = 0;
@@ -9797,7 +9841,7 @@ int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done
     AcquireSRWLockShared(&s_shc_lock);
     AcquireSRWLockShared(&s_fpb_lock);
     s_wd_n = 0;
-    s_wd_jobs = (WdJob*)calloc((size_t)s_shp_n + (pixels ? s_fpb_n : 0) + 1, sizeof *s_wd_jobs);
+    s_wd_jobs = (WdJob*)calloc((size_t)s_shp_n + (pixels ? s_fpb_n + n : 0) + 1, sizeof *s_wd_jobs);
     for (int kind = 1; s_wd_jobs && kind >= (pixels ? 0 : 1); kind--) {
         for (u32 i = 0; i < s_shp_n; i++) {
             if (shader_kind(s_shp_list[i]->p, s_shp_list[i]->len) != kind) continue;
@@ -9809,6 +9853,8 @@ int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done
     for (u32 i = 0; s_wd_jobs && pixels && i < s_fpb_cap; i++)
         if (s_fpb_map[i].srclen && !(s_shc_cap && shc_slot(s_fpb_map[i].key, s_fpb_map[i].srclen)->prog))
             s_wd_jobs[s_wd_n++].e = s_fpb_map[i];
+    for (LONG i = 0; s_wd_jobs && i < s_wd_n; i++) s_wd_jobs[i].nrt = 1;
+    if (s_wd_jobs && pixels && n) wd_other_targets(ucode, bytes, ctrl, n);
     ReleaseSRWLockShared(&s_fpb_lock);
     ReleaseSRWLockShared(&s_shc_lock);
     if (!s_wd_jobs) { snprintf(why, why_len, "out of memory"); return -1; }

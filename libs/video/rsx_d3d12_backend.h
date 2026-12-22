@@ -125,10 +125,13 @@ int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint
 /* The driver's own cache filled ahead of play: a pipeline of each vertex program in the shader cache (after a
  * precompile), and with pixels of each pixel program there and in <shader cache>.dxil.prebuilt, made on `threads`
  * threads and let go. The driver then has them compiled when the game first draws with them. Those it has already take
- * no time. progress(done, total) on this thread, 0 from it to stop there. stats: vertex programs, pixel programs,
- * failed. Returns 0, 1 stopped, or -1 with why. Not with the game running; the process must end by itself, not be
+ * no time. ucode, bytes and ctrl: the title's n fragment programs, as rsx_d3d12_prebuild_fragment_programs has them,
+ * to find those drawn with two colour targets, or with none, which the driver compiles apart (n 0: one for all).
+ * progress(done, total) on this thread, 0 from it to stop there. stats: vertex programs, pixel programs (those of
+ * two kinds twice), failed. Returns 0, 1 stopped, or -1 with why. Not with the game running; the process must end by itself, not be
  * killed, as the driver writes its cache until then. */
-int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done, uint32_t total),
+int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
+                          uint32_t n, int threads, int (*progress)(uint32_t done, uint32_t total),
                           uint32_t stats[3], char* why, size_t why_len);
 
 /* The GPU the settings choose and its driver's version, as text: another one has a cache of its own to fill. 0 if

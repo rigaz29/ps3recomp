@@ -87,8 +87,10 @@ static unsigned s_bufs = 2;
 /* Per-frame index buffer of indexed VP draws, x2 parity. God of War: Ascension's gate takes
  * ~1.5 M a frame with EDGE culling its triangles on the SPUs and ~2.5 M without; past the end a
  * batch falls to the CPU's conversion (ib_full_note), which at that rate cost two thirds of a
- * core and dropped most of the frame's geometry (2 M, the old size, went black). */
-#define VP_MAX_INDICES  (1u << 22)
+ * core and dropped most of the frame's geometry (2 M, the old size, went black). The cutscene after
+ * the last boss went past 4 M in issue #84: 1.5 M batches to the CPU at 15-33 fps, frame generation
+ * on and off. 8 M: 64 MB of upload heap for the two halves. */
+#define VP_MAX_INDICES  (1u << 23)
 #define MAX_DRAWS        16384  /* per-frame draw records. 2048 was sized
                                  * from God of War HD's worst case (~1841):
                                  * God of War: Ascension's first level needs
@@ -19217,6 +19219,13 @@ static void render_frame(void)
     s_dbg_last_draws = s_d3d.draw_count;
     s_d3d.vb_offset  = 0; /* reset for next frame */
     s_d3d.vp_vb_offset = 0;
+    {   /* the most indexes a frame took so far, said at each new 1 Mi (issue #84: the index buffer's size) */
+        static u32 s_ib_peak;
+        if (s_d3d.vp_ib_offset >> 20 > s_ib_peak >> 20)
+            fprintf(stderr, "[D3D12] a frame took %u of %u indexes, the most so far%c", s_d3d.vp_ib_offset,
+                    VP_MAX_INDICES, 10);
+        if (s_d3d.vp_ib_offset > s_ib_peak) s_ib_peak = s_d3d.vp_ib_offset;
+    }
     s_d3d.vp_ib_offset = 0;
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++) {
         s_d3d.draws[_i].indexed = 0;

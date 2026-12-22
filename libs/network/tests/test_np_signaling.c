@@ -16,7 +16,7 @@
  *
  *   cc -std=gnu17 -I include -o test_np_signaling libs/network/tests/test_np_signaling.c \
  *      libs/network/np_signal_client.c [-lws2_32]
- *   test_np_signaling a|b|offline
+ *   test_np_signaling a|b|offline|addresses
  * with PS3_NP_SIGNALING_SERVER, PS3_NP_ONLINE_ID, PS3_NET_P2P_PORT, PEER_NAME and PEER_PORT set.
  */
 #include "../sceNpSignaling.c"
@@ -188,6 +188,83 @@ static int dead_unreachable(u32 conn)
 static const char* s_expect;
 static int got_expected(u32 conn) { (void)conn; return strcmp(s_got, s_expect) == 0; }
 
+/* The address the title knows each peer by, with the server's messages and the peers' datagrams made up. */
+static npsig_msg made_msg(uint8_t type, const char* peer, u8 last, u16 port)
+{
+    npsig_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = type;
+    strncpy(m.peer, peer, 16);
+    m.found = 1;
+    if (last) { m.ip[0] = 10; m.ip[1] = 9; m.ip[2] = 8; m.ip[3] = last; }
+    m.port = port;
+    return m;
+}
+
+static int filtered(const char* from_name, uint8_t type, u8 last, u16 port, uint8_t out_ip[4], uint16_t* out_port)
+{
+    uint8_t buf[128] = "game data";
+    uint32_t len = from_name ? (uint32_t)npsig_udp_punch(buf, sizeof(buf), type, from_name) : 9;
+    const uint8_t ip[4] = {10, 9, 8, last};
+    memcpy(out_ip, ip, 4);
+    *out_port = port;
+    return signal_filter(buf, &len, out_ip, out_port);
+}
+
+static int addresses(void)
+{
+    static const char* const names[4] = {"PlayerB", "PlayerC", "PlayerD", "PlayerE"};
+    SignalingConn* c[4];
+    uint8_t ip[4], ip2[4];
+    uint16_t port;
+    CHECK(sceNpSignalingCreateCtx(SELF_NPID, MAIN_OPD, 0xA1, CTX_OUT) == CELL_OK, "CreateCtx");
+    s_server = NULL;
+    for (int i = 0; i < 4; i++) {
+        put_npid(PEER_NPID, names[i]);
+        sceNpSignalingActivateConnection(1, PEER_NPID, CONN_OUT);
+        c[i] = get_conn(1, vm_read32(CONN_OUT));
+    }
+    /* B and C behind one router, both said to be on 3658; D and E at no known address. */
+    for (int i = 0; i < 4; i++) {
+        npsig_msg m = made_msg(NPSIG_PEER, names[i], i < 2 ? 7 : 0, 3658);
+        on_message(&m);
+    }
+    int apart = 1;
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < i; k++) apart &= !same(c[i]->title_ip, c[i]->title_port, c[k]->title_ip, c[k]->title_port);
+    CHECK(apart, "four players, four addresses for the title");
+    CHECK(!no_ip(c[2]->title_ip) && !no_ip(c[3]->title_ip), "an address for a player at none");
+    CHECK(c[0]->title_ip[0] == 10 && c[0]->title_ip[3] == 7 && c[0]->title_port == 3658,
+          "a player alone at its address keeps it");
+
+    /* The title's datagrams go to the player it means. */
+    for (int i = 0; i < 4; i++) c[i]->relay = 1;
+    int ok = 1;
+    for (int i = 0; i < 4; i++) ok &= signal_route("x", 1, c[i]->title_ip, c[i]->title_port) && c[i]->sent == 1;
+    CHECK(ok, "each datagram counted for the player it was sent to");
+    memcpy(ip, c[1]->title_ip, 4);
+
+    /* C says its name from the router's 3658, B from another port: what comes from each is known as its own. */
+    CHECK(filtered("PlayerC", NPSIG_U_PUNCH, 7, 3658, ip2, &port) == 1, "a punch is kept from the title");
+    CHECK(filtered(NULL, 0, 7, 3658, ip2, &port) == 0 && memcmp(ip2, c[1]->title_ip, 4) == 0 &&
+          port == c[1]->title_port, "from 3658: the player that said its name there");
+    filtered("PlayerB", NPSIG_U_PUNCH_ACK, 7, 40000, ip2, &port);
+    CHECK(filtered(NULL, 0, 7, 40000, ip2, &port) == 0 && memcmp(ip2, c[0]->title_ip, 4) == 0 && port == 3658,
+          "from another port of the router: the other, at the address the title has");
+    CHECK(c[0]->direct && !c[0]->relay, "an answered punch: direct");
+
+    /* A player that moves twice is still the same one to the title. */
+    npsig_msg m = made_msg(NPSIG_MOVED, "PlayerC", 9, 5000);
+    on_message(&m);
+    m = made_msg(NPSIG_MOVED, "PlayerC", 9, 5001);
+    on_message(&m);
+    CHECK(memcmp(ip, c[1]->title_ip, 4) == 0, "moved: the title's address stays");
+    CHECK(filtered(NULL, 0, 9, 5001, ip2, &port) == 0 && memcmp(ip2, ip, 4) == 0, "and what it sends comes from there");
+    sceNpSignalingDestroyCtx(1);
+    printf("%s\n", fails ? "FAILED" : "all passed");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -211,6 +288,8 @@ int main(int argc, char** argv)
     set_nb(s_udp);
     put_npid(SELF_NPID, np_psnr_online_id());
     put_npid(PEER_NPID, peer);
+
+    if (strcmp(role, "addresses") == 0) return addresses();
 
     CHECK(sceNpSignalingCreateCtx(SELF_NPID, MAIN_OPD, 0xA1, CTX_OUT) == CELL_OK, "CreateCtx");
     u32 ctx = vm_read32(CTX_OUT);

@@ -20,6 +20,12 @@
  * neither after 15 seconds the connection is DEAD (PEER_UNREACHABLE). The
  * signaling datagrams never reach the title (np_psnr's P2P hooks).
  *
+ * The title tells its peers apart by address, so each connection has one it
+ * keeps while it lives (title_ip): the first the server gave, or a made-up
+ * one when that is another connection's too (two players behind one router,
+ * both said to be on its P2P port) or not known. The hooks put it in place
+ * of the address the peer is really at, which may change.
+ *
  * Handler calls are queued for the title's next cellSysutilCheckCallback,
  * which also runs np_signaling_pump through np_psnr's ticks.
  */
@@ -61,6 +67,8 @@ void sys_net_allow_peer(const uint8_t ip[4]);   /* sysNet.c: the network guard l
 #define PUNCHES_FAST        10          /* then one a second */
 #define DIRECT_WAIT_MS      3000        /* no answer to our punches by then: the relay */
 #define GIVE_UP_MS          15000       /* no path at all by then: DEAD */
+#define QUIET_MS            3000        /* no game datagram from a peer for this long: a line in the log */
+#define QUIET_SAID          10          /* at most, for one connection */
 
 static int s_initialized = 0;
 
@@ -91,6 +99,14 @@ typedef struct {
     int relay;                 /* our datagrams to it go through the server */
     int punches;
     uint64_t next_punch, path_since;
+    int heard;                 /* a punch or an answer with the peer's name came from ip:port */
+    u8 title_ip[4];            /* where the title has it (0 port: not given yet) */
+    u16 title_port;
+    /* the title's datagrams, for the log */
+    unsigned sent, got;
+    uint64_t opened_at, last_got;
+    int quiet;                 /* said that nothing comes */
+    unsigned quiet_n;
     u8 prev_ip[4];             /* where it was before a MOVED, for datagrams already on their way */
     u16 prev_port;
 } SignalingConn;
@@ -180,7 +196,23 @@ static SignalingConn* new_conn(u32 ctx, const char* peer)
     return NULL;
 }
 
-static void free_conn(SignalingConn* c) { memset(c, 0, sizeof(*c)); }
+/* How the title's datagrams went, once per connection that had any or was open. */
+static void say_traffic(const SignalingConn* c, const char* when)
+{
+    if (!c->opened_at) return;
+    const uint64_t now = now_ms();
+    char last[48] = "none came";
+    if (c->got) snprintf(last, sizeof(last), "the last %.1f s ago", (double)(now - c->last_got) / 1000.0);
+    printf("[sceNpSignaling] \"%s\" %s after %.1f s: %u game datagrams sent, %u received (%s), %s\n", c->peer, when,
+           (double)(now - c->opened_at) / 1000.0, c->sent, c->got, last,
+           c->direct ? "direct" : c->relay ? "through the relay" : "no path");
+}
+
+static void free_conn(SignalingConn* c)
+{
+    say_traffic(c, "closed");
+    memset(c, 0, sizeof(*c));
+}
 
 static int force_relay(void)
 {
@@ -212,9 +244,83 @@ static SignalingConn* conn_by_peer(const char* peer)
     return NULL;
 }
 
-static int at(const SignalingConn* c, const uint8_t ip[4], uint16_t port)
+static int same(const uint8_t a[4], uint16_t ap, const uint8_t b[4], uint16_t bp)
 {
-    return (memcmp(c->ip, ip, 4) == 0 && c->port == port) || (memcmp(c->prev_ip, ip, 4) == 0 && c->prev_port == port);
+    return ap == bp && memcmp(a, b, 4) == 0;
+}
+
+static int no_ip(const uint8_t ip[4]) { return !ip[0] && !ip[1] && !ip[2] && !ip[3]; }
+
+/* The connection a datagram from ip:port is of: a peer that said its name from there first (another may only be said
+ * to be there), then one said to be there, then one that was. */
+static SignalingConn* conn_from(const uint8_t ip[4], uint16_t port)
+{
+    SignalingConn *said = NULL, *was = NULL;
+    for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++) {
+        SignalingConn* c = &s_conn[i];
+        if (!c->in_use || !c->known) continue;
+        if (same(c->ip, c->port, ip, port)) {
+            if (c->heard) return c;
+            if (!said) said = c;
+        } else if (!was && c->prev_port && same(c->prev_ip, c->prev_port, ip, port)) {
+            was = c;
+        }
+    }
+    return said ? said : was;
+}
+
+/* The connection the title means by ip:port. */
+static SignalingConn* conn_of_title(const uint8_t ip[4], uint16_t port)
+{
+    for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++)
+        if (s_conn[i].in_use && s_conn[i].title_port && same(s_conn[i].title_ip, s_conn[i].title_port, ip, port))
+            return &s_conn[i];
+    return NULL;
+}
+
+/* The address the title is to know the peer by, once ip:port is known: see the top. */
+static void give_title_address(SignalingConn* c)
+{
+    if (c->title_port) return;
+    const char* always = getenv("PS3_NP_SIGNALING_OWN_ADDRESS");   /* tests: a made-up one for every peer */
+    const int own = always && *always && *always != '0';
+    if (!own && !no_ip(c->ip) && c->port && !conn_of_title(c->ip, c->port)) {
+        memcpy(c->title_ip, c->ip, 4);
+        c->title_port = c->port;
+        return;
+    }
+    const u8 made_up[4] = {198, 18, 0, (u8)conn_id(c)};     /* RFC 2544's network: nobody is there */
+    memcpy(c->title_ip, made_up, 4);
+    c->title_port = np_psnr_p2p_port();
+    sys_net_allow_peer(c->title_ip);
+    printf("[sceNpSignaling] \"%s\": %s, the game gets one of its own\n", c->peer,
+           own ? "PS3_NP_SIGNALING_OWN_ADDRESS" : no_ip(c->ip) ? "address not known" : "another player's address too");
+}
+
+/* The peer said its name from ip:port. */
+static void heard_at(SignalingConn* c, const uint8_t ip[4], uint16_t port)
+{
+    if (!same(c->ip, c->port, ip, port)) {
+        memcpy(c->prev_ip, c->ip, 4);
+        c->prev_port = c->port;
+        memcpy(c->ip, ip, 4);
+        c->port = port;
+        sys_net_allow_peer(c->ip);
+    }
+    c->heard = 1;
+}
+
+/* A datagram of the peer's goes to the title: from the address it knows. */
+static void to_title(SignalingConn* c, uint8_t from_ip[4], uint16_t* from_port)
+{
+    const uint64_t now = now_ms();
+    if (!c->got && c->opened_at)
+        printf("[sceNpSignaling] \"%s\": the first game datagram %.1f s after the connection\n", c->peer,
+               (double)(now - c->opened_at) / 1000.0);
+    c->got++;
+    c->last_got = now;
+    memcpy(from_ip, c->title_ip, 4);
+    *from_port = c->title_port;
 }
 
 /* Queue the handlers' call: the main handler takes DEAD, ESTABLISHED and
@@ -283,6 +389,7 @@ static void make_active(SignalingConn* c, const u8 ip[4], u16 port)
     c->known = 1;
     c->status = SCE_NP_SIGNALING_CONN_STATUS_ACTIVE;
     if (!c->due) c->due = now_ms() + delay_ms();
+    give_title_address(c);
     start_path(c);
 }
 
@@ -294,6 +401,7 @@ static void peer_opened(SignalingConn* c, const npsig_msg* m)
     c->port = m->port;
     c->known = 1;
     c->status = SCE_NP_SIGNALING_CONN_STATUS_ACTIVE;
+    give_title_address(c);
     start_path(c);
     emit(c->ctx, conn_id(c), SCE_NP_SIGNALING_EVENT_EXT_PEER_ACTIVATED, 0);
 }
@@ -324,6 +432,7 @@ static void on_message(const npsig_msg* m)
             if (!c->peer_active) break;
             c->peer_active = 0;
             c->mutual_sent = 0;
+            say_traffic(c, "deactivated by the peer");
             emit(c->ctx, conn_id(c), SCE_NP_SIGNALING_EVENT_EXT_PEER_DEACTIVATED, 0);
             if (!c->we_active) free_conn(c);
             break;
@@ -335,6 +444,7 @@ static void on_message(const npsig_msg* m)
             c->prev_port = c->port;
             memcpy(c->ip, m->ip, 4);
             c->port = m->port;
+            c->heard = 0;
             if (!c->direct) start_path(c);
             else sys_net_allow_peer(c->ip);
             break;
@@ -374,7 +484,13 @@ static int signal_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t*
 {
     npsig_udp u;
     uint8_t ack[NPSIG_UDP_HEAD];
-    if (!npsig_udp_parse(buf, *len, &u)) return 0;
+    if (!npsig_udp_parse(buf, *len, &u)) {
+        LOCK();
+        SignalingConn* from = conn_from(from_ip, *from_port);
+        if (from) to_title(from, from_ip, from_port);
+        UNLOCK();
+        return 0;
+    }
     LOCK();
     SignalingConn* c = u.peer[0] ? conn_by_peer(u.peer) : NULL;
     switch (u.type) {
@@ -393,18 +509,13 @@ static int signal_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t*
         /* Answer, whoever it is: the peer learns its datagrams reach us and
          * ours reach it. A peer seen at another port than we were told
          * (its router's doing) is answered, and reached, there. */
-        if (c && c->known && !at(c, from_ip, *from_port)) {
-            memcpy(c->prev_ip, c->ip, 4);
-            c->prev_port = c->port;
-            memcpy(c->ip, from_ip, 4);
-            c->port = *from_port;
-            sys_net_allow_peer(c->ip);
-        }
+        if (c && c->known) heard_at(c, from_ip, *from_port);
         np_psnr_p2p_send(ack, (uint32_t)npsig_udp_punch(ack, sizeof(ack), NPSIG_U_PUNCH_ACK, np_psnr_online_id()),
                          from_ip, *from_port);
         break;
     case NPSIG_U_PUNCH_ACK:
-        if (c && !c->direct) {
+        if (c && c->known && !c->direct) {
+            heard_at(c, from_ip, *from_port);
             c->direct = 1;
             if (c->relay && !force_relay()) c->relay = 0;
             printf("[sceNpSignaling] \"%s\" at %u.%u.%u.%u:%u: direct\n", c->peer, from_ip[0], from_ip[1],
@@ -415,8 +526,7 @@ static int signal_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t*
         if (c && c->known && memcmp(from_ip, s_welcome.server_ip, 4) == 0) {
             memmove(buf, u.payload, u.len);
             *len = (uint32_t)u.len;
-            memcpy(from_ip, c->ip, 4);
-            *from_port = c->port;
+            to_title(c, from_ip, from_port);
             UNLOCK();
             return 0;
         }
@@ -427,8 +537,8 @@ static int signal_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t*
 }
 
 /* Every datagram the title sends from its P2P socket (np_psnr's hook): to a
- * peer on the relay, it goes to the server wrapped; to a peer's old address
- * (before its router showed another), to the new one. */
+ * peer on the relay, it goes to the server wrapped; else to where the peer
+ * is, when the title knows it by another address. */
 static int signal_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
 {
     char peer[17];
@@ -436,11 +546,11 @@ static int signal_route(const void* buf, uint32_t len, const uint8_t ip[4], uint
     uint16_t now_port = 0;
     peer[0] = 0;
     LOCK();
-    for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX && !peer[0] && !now_port; i++) {
-        const SignalingConn* c = &s_conn[i];
-        if (!c->in_use || !at(c, ip, port)) continue;
+    SignalingConn* c = conn_of_title(ip, port);
+    if (c) {
+        c->sent++;
         if (c->relay) memcpy(peer, c->peer, 17);
-        else if (c->direct && (memcmp(c->ip, ip, 4) != 0 || c->port != port)) {
+        else if (!same(c->ip, c->port, ip, port)) {
             memcpy(now_ip, c->ip, 4);
             now_port = c->port;
         }
@@ -484,10 +594,23 @@ void np_signaling_pump(void)
     for (int i = 0; i < SCE_NP_SIGNALING_CONN_MAX; i++) {
         SignalingConn* c = &s_conn[i];
         if (!c->in_use) continue;
+        if (c->opened_at) {
+            /* The game gives a player up after 10 s without its data: the log says when none comes. */
+            const uint64_t since = c->got ? c->last_got : c->opened_at;
+            if (!c->quiet && now >= since + QUIET_MS) {
+                c->quiet = 1;
+                if (c->quiet_n++ < QUIET_SAID)
+                    printf("[sceNpSignaling] \"%s\": no game datagram for %.1f s (%u sent, %u received, %s)\n", c->peer,
+                           (double)(now - since) / 1000.0, c->sent, c->got,
+                           c->direct ? "direct" : c->relay ? "through the relay" : "no path");
+            } else if (c->quiet && now < since + QUIET_MS) {
+                c->quiet = 0;
+            }
+        }
         if (c->known && !c->direct) {
             /* Punch toward the peer until one is answered (the relay too: a
              * direct path found later takes over). */
-            if (now >= c->next_punch && !force_relay()) {
+            if (now >= c->next_punch && !force_relay() && !no_ip(c->ip)) {
                 size_t n = npsig_udp_punch(pkt, sizeof(pkt), NPSIG_U_PUNCH, np_psnr_online_id());
                 if (np_psnr_p2p_send(pkt, (uint32_t)n, c->ip, c->port) >= 0) c->punches++;
                 c->next_punch = now + (c->punches < PUNCHES_FAST ? PUNCH_MS : 1000);
@@ -522,6 +645,7 @@ void np_signaling_pump(void)
         if (c->we_active && c->due && now >= c->due && (c->direct || c->relay)) {
             if (!c->established_sent) {
                 c->established_sent = 1;
+                c->opened_at = now;
                 emit(c->ctx, conn_id(c), SCE_NP_SIGNALING_EVENT_ESTABLISHED, 0);
             }
             if (c->peer_active && !c->mutual_sent) {
@@ -710,8 +834,8 @@ s32 sceNpSignalingGetConnectionStatus(u32 ctxId, u32 connId, u32 connStatus, u32
     int ok_ctx = get_ctx(ctxId) != NULL;
     SignalingConn* c = get_conn(ctxId, connId);
     int status = c ? c->status : SCE_NP_SIGNALING_CONN_STATUS_INACTIVE;
-    u32 addr = (c && c->known) ? ip_word(c->ip) : 0;
-    u16 port = (c && c->known) ? c->port : 0;
+    u32 addr = (c && c->known) ? ip_word(c->title_ip) : 0;
+    u16 port = (c && c->known) ? c->title_port : 0;
     UNLOCK();
     if (!ok_ctx) return (s32)SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
     if (connStatus) vm_write32(connStatus, (u32)status);
@@ -739,8 +863,8 @@ s32 sceNpSignalingGetConnectionInfo(u32 ctxId, u32 connId, s32 code, u32 info)
         for (int i = 0; i < SCE_NP_SIGNALING_NPID_SIZE; i++) vm_write8(info + (u32)i, copy.npid[i]);
         break;
     case SCE_NP_SIGNALING_CONN_INFO_PEER_ADDRESS:
-        vm_write32(info, copy.known ? ip_word(copy.ip) : 0);
-        vm_write16(info + 4, copy.known ? copy.port : 0);
+        vm_write32(info, copy.known ? ip_word(copy.title_ip) : 0);
+        vm_write16(info + 4, copy.known ? copy.title_port : 0);
         break;
     case SCE_NP_SIGNALING_CONN_INFO_MAPPED_ADDRESS:
         vm_write32(info, ip_word(s_mapped_ip));
@@ -776,7 +900,8 @@ s32 sceNpSignalingGetConnectionFromPeerAddress(u32 ctxId, u32 peerAddr, u32 peer
     u32 id = 0;
     for (int i = 0; ok_ctx && i < SCE_NP_SIGNALING_CONN_MAX && !id; i++) {
         SignalingConn* c = &s_conn[i];
-        if (c->in_use && c->ctx == ctxId && c->known && ip_word(c->ip) == peerAddr && c->port == (u16)peerPort)
+        if (c->in_use && c->ctx == ctxId && c->known && ip_word(c->title_ip) == peerAddr &&
+            c->title_port == (u16)peerPort)
             id = conn_id(c);
     }
     UNLOCK();

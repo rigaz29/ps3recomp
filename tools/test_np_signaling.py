@@ -6,7 +6,8 @@ the test twice at once, as PlayerA (P2P port 37658) and PlayerB (37659: a game r
 socket: each activates a connection to the other, both see ESTABLISHED and EXT_MUTUAL_ACTIVATED with the other's
 address and port once the punches are answered, datagrams go both ways, and A sees B leave (DEAD,
 TERMINATED_BY_PEER). Then the same pair with PS3_NP_SIGNALING_RELAY=1, the datagrams through the server's relay. A
-last run with no server ends its activation DEAD (PEER_UNREACHABLE).
+run with no server ends its activation DEAD (PEER_UNREACHABLE). The last gives four players made-up addresses, two of
+them the same and two unknown: the title has a different one for each, and keeps it when a player moves.
 
 It needs a host C compiler (under CI=1 a missing one fails instead of skipping).
 
@@ -87,10 +88,12 @@ def main():
                 rc = 1
         env = {k: v for k, v in os.environ.items() if k != "PS3_NP_SIGNALING_SERVER"}
         env.update(PS3_NP_ONLINE_ID="PlayerA")
-        p = subprocess.run([exe, "offline"], env=env, capture_output=True, text=True, timeout=60)
-        print("--- offline ---")
-        sys.stdout.write(p.stdout + p.stderr)
-        rc = rc or p.returncode
+        env.update(PS3_NET_P2P_PORT="37658")
+        for role in ("offline", "addresses"):
+            p = subprocess.run([exe, role], env=env, capture_output=True, text=True, timeout=60)
+            print("--- %s ---" % role)
+            sys.stdout.write(p.stdout + p.stderr)
+            rc = rc or p.returncode
         print("PASS" if rc == 0 else "FAIL")
         return 1 if rc else 0
 

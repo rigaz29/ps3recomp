@@ -1444,7 +1444,7 @@ typedef struct ShProg { u64 id; u32 len; u32 mark; const u8* p; } ShProg;
 /* ShProg.mark: shc_fold_start's, while it looks at the pipelines (DROP, KEEP), and what it leaves out of the pack
  * (GONE): a program it left out that a draw uses again goes back onto the journal (shp_put, shc_keep,
  * d3d_compile_cached), else the pipelines made with it would name a program the next start does not have. */
-#define SHP_DROP     0x10u          /* a program of old pipelines, or an old fetch text's */
+#define SHP_DROP     0x10u          /* a program of old pipelines, or an old vertex text's */
 #define SHP_KEEP     0x20u          /* a program of a pipeline it keeps */
 #define SHP_GONE     0x40u          /* left out of the last pack, and not used since */
 typedef struct { u64 key; u32 srclen; ShProg* prog; } ShaderCacheEntry;
@@ -1488,10 +1488,10 @@ static PsocRec* s_psoc_recs;
  * nor an earlier dynamic form's (2: the alpha test still compiled in). */
 #define PSOC_VERSION     1u
 #define PSOC_VERSION_DYN (1u + FP_DYN_FORM)
-/* In that first word's second byte, for a pipeline whose vertex program fetches its own attributes (no input layout):
- * the fetch text's form (VP_RAW_FORM), 0 before it had one. */
-#define PSOC_RAW_SHIFT   8
-#define VP_RAW_FORM      1u
+/* In that first word's second byte: the form of the vertex programs' texts (what is added to the decompiler's: the raw
+ * fetch, vp_edge_text), 0 before they had one. */
+#define PSOC_VP_SHIFT    8
+#define VP_TEXT_FORM     2u
 static u32 psoc_rec_tag(const PsocRec* r)
 {
     u32 v = 0;
@@ -1499,12 +1499,13 @@ static u32 psoc_rec_tag(const PsocRec* r)
     return v;
 }
 static u32 s_psoc_nrecs, s_psoc_rcap;
-static int psoc_rec_raw_old(const PsocRec* r);
+/* The pipeline's vertex program has a text of another form than this build's. */
+static int psoc_rec_vp_old(const PsocRec* r) { return psoc_rec_tag(r) >> PSOC_VP_SHIFT != VP_TEXT_FORM; }
 /* A pipeline no session asks for again: of the pixel shaders' other form while the new one is on (dyn), or with an old
- * fetch text in its vertex program. */
+ * text in its vertex program. */
 static int psoc_rec_gone(const PsocRec* r, int dyn)
 {
-    return (dyn && (psoc_rec_tag(r) & 0xFFu) != PSOC_VERSION_DYN) || psoc_rec_raw_old(r);
+    return (dyn && (psoc_rec_tag(r) & 0xFFu) != PSOC_VERSION_DYN) || psoc_rec_vp_old(r);
 }
 
 /* D3D12_SHADER_OPT=0|1|2|3|skip: the D3DCompile optimisation level for guest
@@ -2047,7 +2048,7 @@ static void shc_fold_start(const char* why, int old_pso, u64 jlen, int wait)
          * programs only they had, with the sources that name them: no draw asks for them again. On a store of 1,787 pipelines (2026-11-18) all were old: the start's build took
          * 57 s and 918 MB more for them with a cold driver cache; 886 programs went with them. The vertex programs
          * and everything else stay; with it off, all of it. */
-        /* The same for the vertex programs with an old fetch text (VP_RAW_FORM) and their pipelines, the setting on or
+        /* The same for the vertex programs with an old text (VP_TEXT_FORM) and their pipelines, the setting on or
          * off; those no pipeline had, the precompile has marked (rsx_d3d12_precompile_vertex_programs). */
         const int dyn = fp_dyn_on();
         for (u32 r = 0; r < s_psoc_nrecs; r++) {
@@ -2055,7 +2056,7 @@ static void shc_fold_start(const char* why, int old_pso, u64 jlen, int wait)
             ShProg* vs = shp_get(s_psoc_recs[r].vs);
             if (psoc_rec_gone(&s_psoc_recs[r], dyn)) {
                 if (ps && dyn && (psoc_rec_tag(&s_psoc_recs[r]) & 0xFFu) != PSOC_VERSION_DYN) ps->mark |= SHP_DROP;
-                if (vs && psoc_rec_raw_old(&s_psoc_recs[r])) vs->mark |= SHP_DROP;
+                if (vs && psoc_rec_vp_old(&s_psoc_recs[r])) vs->mark |= SHP_DROP;
                 F->drop_pipes++;
                 continue;
             }
@@ -2786,7 +2787,7 @@ static u32 psoc_state_bytes(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int db
         pd->StreamOutput.NumEntries || pd->CachedPSO.CachedBlobSizeInBytes)
         return 0;
     psoc_u32(b, &n, (fp_dyn_on() ? PSOC_VERSION_DYN : PSOC_VERSION) |
-                    (pd->InputLayout.NumElements ? 0u : VP_RAW_FORM << PSOC_RAW_SHIFT));
+                    VP_TEXT_FORM << PSOC_VP_SHIFT);
     psoc_u32(b, &n, (u32)dbt);
     const D3D12_BLEND_DESC* bl = &pd->BlendState;
     psoc_u32(b, &n, (u32)bl->AlphaToCoverageEnable); psoc_u32(b, &n, (u32)bl->IndependentBlendEnable);
@@ -2844,7 +2845,7 @@ static int psoc_state_read(const u8* b, u32 n, D3D12_GRAPHICS_PIPELINE_STATE_DES
     u32 o = 0;
 #define PSOC_RD() (o + 4u <= n ? (o += 4u, *(const u32*)(b + o - 4u)) : (o = n + 1u, 0u))
     memset(pd, 0, sizeof *pd);
-    const u32 ver = PSOC_RD() & 0xFFu;   /* the fetch text's form: psoc_rec_raw_old */
+    const u32 ver = PSOC_RD() & 0xFFu;   /* the vertex texts' form: psoc_rec_vp_old */
     if (ver != PSOC_VERSION && ver != PSOC_VERSION_DYN) return 0;   /* an earlier dynamic form's: not built */
     *dbt = (int)PSOC_RD();
     D3D12_BLEND_DESC* bl = &pd->BlendState;
@@ -2897,17 +2898,6 @@ static int psoc_state_read(const u8* b, u32 n, D3D12_GRAPHICS_PIPELINE_STATE_DES
 #undef PSOC_RD
     pd->pRootSignature = s_d3d.vp_root_sig;
     return o == n;
-}
-
-/* The pipeline's vertex program fetches its attributes with a text of another form than this build's. */
-static int psoc_rec_raw_old(const PsocRec* r)
-{
-    if (psoc_rec_tag(r) >> PSOC_RAW_SHIFT == VP_RAW_FORM) return 0;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
-    D3D12_INPUT_ELEMENT_DESC il[16];
-    char names[16][16];
-    int dbt = 0;
-    return psoc_state_read(r->st, r->stn, &pd, il, names, &dbt) && !pd.InputLayout.NumElements;
 }
 
 static u64 psoc_key(const char* hlsl, size_t hn, const void* vs, size_t vn, const u8* st, u32 stn)
@@ -9020,6 +9010,8 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
            (unsigned long long)s_d3d.frame_count, dir, ndraws);
 }
 
+static void vp_edge_text(char* hlsl, size_t cap);
+
 /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
 static void compile_vp(void)
@@ -9038,6 +9030,7 @@ static void compile_vp(void)
     s_d3d.vp_uses_c03 = (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
                          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
     if (ni <= 0) { printf("[VP] decompile failed (%d)\n", ni); s_d3d.vp_compiled_bytes = st->vp_ucode_bytes; return; }
+    vp_edge_text(hlsl, sizeof hlsl);   /* the text the precompile made of it */
     if (getenv("VP_DUMP")) {
         FILE* vf = fopen("vp_dump.hlsl", "w");
         if (vf) { fwrite(hlsl, 1, strlen(hlsl), vf); fclose(vf);
@@ -9186,6 +9179,29 @@ static u32 vp_hash_ucode(const u8* p, u32 n)
     return h ? h : 1u;
 }
 
+/* display.ultrawide, the screen's edges: the title keeps its 2D inside the 16:9 in the middle, so a fade, a backdrop
+ * or a cutscene's bars would stop there with the scene going on beside them. When the draw asks for it
+ * (vp_posoffset.w the 16:9's share of the width, vp_record_cb), a flat vertex on that edge, within a few of the title's
+ * pixels, goes to the screen's; inside the 16:9 nothing moves, and neither does one well past the edge: the HUD slides
+ * in and out from there, and pulled to the screen's edge its pieces stretched across the side (issue #23).
+ * A picture the title made at the display's size (vp_posoffset.w less than 0: a studio's logo, a notice) comes the
+ * other way: its vertices at the screen's edges go to the 16:9's, so it keeps its shape in the middle. The title's
+ * movies set their own width and stay as they are. In every program's text, 16:9 or not (vp_posoffset.w 0): with the
+ * share compiled in, as before, none of those compiled ahead was an ultrawide session's. */
+static void vp_edge_text(char* hlsl, size_t cap)
+{
+    static const char anchor[] = "Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);";
+    static const char add[] =   /* 0.003: 2 pixels of 1280 */
+        "\n    if (vp_posoffset.w > 0.0 && abs(_p.w - 1.0) < 0.001 &&"
+        " abs(abs(Out.pos.x) - vp_posoffset.w) < 0.003 * vp_posoffset.w) Out.pos.x = sign(Out.pos.x);"
+        "\n    if (vp_posoffset.w < 0.0 && abs(Out.pos.x) >= 0.999 * abs(Out.pos.w)) Out.pos.x *= -vp_posoffset.w;";
+    char* at = strstr(hlsl, anchor);
+    if (!at || strlen(hlsl) + sizeof add > cap) return;
+    at += sizeof anchor - 1;
+    memmove(at + sizeof add - 1, at, strlen(at) + 1);
+    memcpy(at, add, sizeof add - 1);
+}
+
 static int vp_get_vs(const rsx_state* st)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
@@ -9290,35 +9306,16 @@ static int vp_get_vs(const rsx_state* st)
             at += n;
         }
     }
-    /* display.ultrawide, the screen's edges: the title keeps its 2D inside the 16:9 in the middle, so a fade, a backdrop
-     * or a cutscene's bars would stop there with the scene going on beside them. When the draw asks for it
-     * (vp_posoffset.w 1, vp_record_cb), a flat vertex on that edge, within a few of the title's pixels, goes to the
-     * screen's; inside the 16:9 nothing moves, and neither does one well past the edge: the HUD slides in and out from
-     * there, and pulled to the screen's edge its pieces stretched across the side (issue #23).
-     * A picture the title made at the display's size (vp_posoffset.w -1: a studio's logo, a notice) comes the other way:
-     * its vertices at the screen's edges go to the 16:9's, so it keeps its shape in the middle. The title's movies set
-     * their own width and stay as they are. */
-    if (s_wide != 1.0f) {
-        static const char anchor[] = "Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);";
-        char add[400];
-        const int n = snprintf(add, sizeof add,
-                               " if (vp_posoffset.w > 0.0 && abs(_p.w - 1.0) < 0.001 && abs(abs(Out.pos.x) - %f) < %f)"
-                               " Out.pos.x = sign(Out.pos.x);"
-                               " if (vp_posoffset.w < 0.0 && abs(Out.pos.x) >= 0.999 * abs(Out.pos.w)) Out.pos.x *= %f;",
-                               1.0f / s_wide, 0.003f / s_wide, 1.0f / s_wide);   /* 0.003 / s_wide: 2 pixels of 1280 */
-        char* at = strstr(hlsl, anchor);
-        if (at && n > 0 && n < (int)sizeof add && strlen(hlsl) + (size_t)n < sizeof hlsl) {
-            at += sizeof anchor - 1;
-            memmove(at + n, at, strlen(at) + 1);
-            memcpy(at, add, (size_t)n);
-        }
-    }
+    vp_edge_text(hlsl, sizeof hlsl);
     /* A worker builds it unless the disk cache has it (D3D12_ASYNC_SHADERS);
      * the draws that use it wait for it in vp_get_fp_pso. */
     ID3DBlob* vb = NULL;
     ShaderJob* vjob = NULL;
     if (sj_workers() > 0) {
         vb = shc_find(hlsl, strlen(hlsl), "vs_5_0");
+        static int nn = 0;
+        if (!vb && PS3_LOG_FIRST(nn, 32))
+            printf("[d3d12] vertex shader not built ahead: program 0x%08X, %d instructions%c", hash, ni, 10);
         if (!vb) vjob = sj_submit(hlsl, strlen(hlsl), "guest_vp2", "vs_5_0", NULL, NULL, 0);
     }
     if (!vb && !vjob) {
@@ -9409,7 +9406,7 @@ static int vp_get_vs(const rsx_state* st)
  * less; with the fetch below, which reads the attribute's dwords once and converts them every way before it picks one,
  * and no loop, 15 times less, in the same time in DXC. It never reads past the attribute's last dword. Checked against
  * the old one over 50 million fetches of random bytes, every type, length and alignment: the same bits, on the GPU and
- * on WARP (docs/notes/2026-12-22-driver-cache-warm.md of Ascension-R). VP_RAW_FORM goes up with the text, so that the
+ * on WARP (docs/notes/2026-12-22-driver-cache-warm.md of Ascension-R). VP_TEXT_FORM goes up with the text, so that the
  * old one's pipelines leave the store (psoc_rec_gone). */
 static const char s_vp_raw_hlsl[] =
     "ByteAddressBuffer vp_raw : register(t8);\n"
@@ -9509,6 +9506,33 @@ static char* vp_raw_text(const char* src, size_t* len)
     return out;
 }
 
+/* The text of frame generation's draw of what moves (fg_obj_pso), from the program's: the raw fetch, with this frame's
+ * position and the last one's in place of its texture coordinates 0 and 1. Malloc'ed, or NULL. */
+static char* vp_motion_text(const char* hlsl, size_t* len)
+{
+    size_t n = 0;
+    char* raw = vp_raw_text(hlsl, &n);
+    const char* at = raw ? strstr(raw, "    VSOutput Out;\n") : NULL;
+    if (!at) { free(raw); return NULL; }
+    const int c = s_fg.cam_reg, p = s_fg.prev_reg, a = s_fg.prev_attr;
+    char mid[512];
+    const int m = snprintf(mid, sizeof mid,
+        "    o[0] = vp_c[%d] * v[0].x + vp_c[%d] * v[0].y + vp_c[%d] * v[0].z + vp_c[%d] * v[0].w;\n"
+        "    o[7] = o[0];\n"
+        "    o[8] = vp_c[%d] * v[%d].x + vp_c[%d] * v[%d].y + vp_c[%d] * v[%d].z + vp_c[%d] * v[%d].w;\n",
+        c, c + 1, c + 2, c + 3, p, a, p + 1, a, p + 2, a, p + 3, a);
+    const size_t head = (size_t)(at - raw);
+    char* src = (char*)malloc(n + (size_t)m + 1);
+    if (src) {
+        memcpy(src, raw, head);
+        memcpy(src + head, mid, (size_t)m);
+        memcpy(src + head + m, at, n - head + 1);
+        *len = n + (size_t)m;
+    }
+    free(raw);
+    return src;
+}
+
 /* ---------------------------------------------------------------------------
  * Vertex programs compiled ahead of play (rsx_d3d12_precompile_vertex_programs)
  *
@@ -9561,16 +9585,6 @@ static int shader_kind(const u8* p, u32 n)
     return -1;
 }
 
-/* A vertex program that takes SV_VertexID, as those that fetch their own attributes do. */
-static int shader_reads_vertex_id(const u8* p, u32 n)
-{
-    static const char id[] = "SV_VertexID";
-    if (shader_kind(p, n) != 1) return 0;
-    for (const u8* q = p; (q = (const u8*)memchr(q, 'S', (size_t)(p + n - q))) != NULL; q++)
-        if ((size_t)(p + n - q) >= sizeof id - 1 && !memcmp(q, id, sizeof id - 1)) return 1;
-    return 0;
-}
-
 int rsx_d3d12_precompile_open(char* why, size_t why_len)
 {
     if (!s_d3d.device) {
@@ -9605,9 +9619,9 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
     u32 maxb = 0;
     for (u32 i = 0; i < n; i++) if (bytes[i] > maxb) maxb = bytes[i];
     u32* words = (u32*)malloc((size_t)maxb + 16);
-    s_pc_jobs = (PcJob*)calloc((size_t)n * 2 + 1, sizeof *s_pc_jobs);
+    s_pc_jobs = (PcJob*)calloc((size_t)n * 3 + 1, sizeof *s_pc_jobs);
     u32 kcap = 1024;
-    while (kcap < n * 4 + 16) kcap *= 2;
+    while (kcap < n * 6 + 16) kcap *= 2;
     u64* keys = (u64*)calloc(kcap, sizeof *keys);   /* the batch's keys, for its repeats */
     if (!words || !s_pc_jobs || !keys) {
         free(words); free(s_pc_jobs); free(keys); s_pc_jobs = NULL;
@@ -9623,11 +9637,16 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
         }
         rsx_vp_set_branch_base(0);
         if (rsx_vp_decompile((const u8*)words, nw * 4, hlsl, sizeof hlsl) <= 0) { stats[2]++; continue; }
-        size_t rl = 0;
+        vp_edge_text(hlsl, sizeof hlsl);
+        size_t rl = 0, ml = 0;
         char* raw = vp_raw_text(hlsl, &rl);
-        for (int k = 0; k < 2; k++) {
-            const char* s = k ? raw : hlsl;
-            const size_t l = k ? rl : strlen(hlsl);
+        /* and for a program that has last frame's camera, frame generation's draw of what moves */
+        char prev[24];
+        snprintf(prev, sizeof prev, "vp_c[%d]", s_fg.prev_reg);
+        char* motion = s_fg.cam_reg >= 0 && s_fg.prev_reg >= 0 && strstr(hlsl, prev) ? vp_motion_text(hlsl, &ml) : NULL;
+        for (int k = 0; k < 3; k++) {
+            const char* s = k == 2 ? motion : k ? raw : hlsl;
+            const size_t l = k == 2 ? ml : k ? rl : strlen(hlsl);
             if (!s) continue;
             const u64 key = shc_key(s, l, "vs_5_0", flags) ^ (u64)l * 0x9E3779B97F4A7C15ull;
             u32 slot = (u32)(key ^ (key >> 32)) & (kcap - 1);
@@ -9640,12 +9659,13 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
             if (have) { stats[1]++; continue; }
             PcJob* j = &s_pc_jobs[s_pc_n++];
             j->len = l;
-            j->name = k ? "guest_vp_raw" : "guest_vp2";
+            j->name = k == 2 ? "guest_vp_motion" : k ? "guest_vp_raw" : "guest_vp2";
             j->src = (char*)malloc(l + 1);
             if (j->src) memcpy(j->src, s, l + 1);
             else s_pc_n--;
         }
         free(raw);
+        free(motion);
     }
     free(words);
 
@@ -9675,14 +9695,14 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
     /* Packed, on this thread: what was compiled, and whatever the cache was
      * waiting to pack (the files from before the store, a grown journal). */
     AcquireSRWLockExclusive(&s_shc_lock);
-    /* The programs that fetch their own attributes and are not of this batch's texts were compiled from an old fetch
-     * text (VP_RAW_FORM): they go, or a pipeline of this form keeps them (shc_fold_start). One of a program that is not
-     * in the title's files goes with them, and is compiled again if a draw needs it. */
+    /* The vertex programs that are not of this batch's texts were compiled from old ones (VP_TEXT_FORM): they go, or a
+     * pipeline of this form keeps them (shc_fold_start). One of a program that is not in the title's files goes with
+     * them, and is compiled again if a draw needs it. */
     u32 old = 0;
     for (int pass = 0; pass < 2; pass++)
         for (u32 i = 0; i < s_shc_cap; i++) {
             const ShaderCacheEntry* e = &s_shc[i];
-            if (!e->prog || !shader_reads_vertex_id(e->prog->p, e->prog->len)) continue;
+            if (!e->prog || shader_kind(e->prog->p, e->prog->len) != 1) continue;
             const u64 key = e->key ^ (u64)e->srclen * 0x9E3779B97F4A7C15ull;
             u32 slot = (u32)(key ^ (key >> 32)) & (kcap - 1);
             while (keys[slot] && keys[slot] != key) slot = (slot + 1) & (kcap - 1);
@@ -9776,7 +9796,8 @@ static int fp_dyn_text(const u8* prog, u32 prog_max, u32 fp_ctrl, u32 dshadow, c
 
 /* The jobs of the pixel programs drawn with two targets, or none: from the title's programs, by the text a draw makes
  * of each. s_shc_lock and s_fpb_lock held; s_wd_jobs has room for n more. */
-static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl, u32 n)
+static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
+                             const uint16_t* depth, u32 n)
 {
     char* text = (char*)malloc(RSX_FP_HLSL_BUFFER_SIZE);
     u32 cap = 1024;
@@ -9787,7 +9808,8 @@ static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes,
         u32 written = 0;
         const u32 live = rsx_fp_color_exports(ucode[i], bytes[i], c, &written);
         const u32 nrt = (live & 2u) ? 2u : !(written & ~1u) ? 0u : 1u;
-        if (nrt == 1u || fp_dyn_text(ucode[i], bytes[i], c, 0, NULL, 0, 0, text, RSX_FP_HLSL_BUFFER_SIZE, NULL) <= 0)
+        if (nrt == 1u || fp_dyn_text(ucode[i], bytes[i], c, depth ? depth[i] : 0, NULL, 0, 0, text,
+                                      RSX_FP_HLSL_BUFFER_SIZE, NULL) <= 0)
             continue;
         const u32 len = (u32)strlen(text);
         const u64 key = shc_key(text, len, "ps_5_0", shc_flags());
@@ -9810,7 +9832,7 @@ static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes,
 }
 
 int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
-                          uint32_t n, int threads, int (*progress)(uint32_t done, uint32_t total),
+                          const uint16_t* depth, uint32_t n, int threads, int (*progress)(uint32_t done, uint32_t total),
                           uint32_t stats[3], char* why, size_t why_len)
 {
     stats[0] = stats[1] = stats[2] = 0;
@@ -9854,7 +9876,7 @@ int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_
         if (s_fpb_map[i].srclen && !(s_shc_cap && shc_slot(s_fpb_map[i].key, s_fpb_map[i].srclen)->prog))
             s_wd_jobs[s_wd_n++].e = s_fpb_map[i];
     for (LONG i = 0; s_wd_jobs && i < s_wd_n; i++) s_wd_jobs[i].nrt = 1;
-    if (s_wd_jobs && pixels && n) wd_other_targets(ucode, bytes, ctrl, n);
+    if (s_wd_jobs && pixels && n) wd_other_targets(ucode, bytes, ctrl, depth, n);
     ReleaseSRWLockShared(&s_fpb_lock);
     ReleaseSRWLockShared(&s_shc_lock);
     if (!s_wd_jobs) { snprintf(why, why_len, "out of memory"); return -1; }
@@ -11018,7 +11040,7 @@ static int fpb_begin_file(void)
 }
 
 int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
-                                         uint32_t n, int threads, int background,
+                                         const uint16_t* depth, uint32_t n, int threads, int background,
                                          void (*progress)(uint32_t done, uint32_t total),
                                          uint32_t stats[3], char* why, size_t why_len)
 {
@@ -11097,8 +11119,8 @@ int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint
     s_fpbw_idle = background;
     s_fpbj_wrote = s_fpbj_failed = s_fpbj_stop = 0;
 
-    /* The texts a batch at a time, on this thread (fp_dyn_text as a draw's: no alpha test, sign expansion or
-     * comparison), then compiled on the threads; texts this run or the file has already passed over. */
+    /* The texts a batch at a time, on this thread (fp_dyn_text as a draw's: no alpha test or sign expansion, the
+     * comparison where depth has it), then compiled on the threads; texts this run or the file has already passed over. */
     enum { BATCH = 256 };
     static char text[RSX_FP_HLSL_BUFFER_SIZE];
     s_fpbj = (FpbJob*)calloc(BATCH, sizeof *s_fpbj);
@@ -11118,7 +11140,7 @@ int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint
         u32 skipped = 0;
         for (; i < n && s_fpbj_n < BATCH; i++) {
             const u32 c = ctrl[i] & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT);
-            if (fp_dyn_text(ucode[i], bytes[i], c, 0, NULL, 0, 0, text, sizeof text, NULL) <= 0) {
+            if (fp_dyn_text(ucode[i], bytes[i], c, depth ? depth[i] : 0, NULL, 0, 0, text, sizeof text, NULL) <= 0) {
                 failed_text++; skipped++;
                 continue;
             }
@@ -11801,6 +11823,24 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
     }
     if (dyn) fpb_note_variant(hlsl, atest, expand, dshadow);
+    if (dyn && s_fpb_n) {   /* one the build ahead has not: said, so that a log tells which */
+        const size_t hn = strlen(hlsl);
+        const u64 key = shc_key(hlsl, hn, "ps_5_0", shc_flags());
+        AcquireSRWLockShared(&s_shc_lock);
+        int have = s_shc_cap && shc_slot(key, (u32)hn)->prog != NULL;
+        ReleaseSRWLockShared(&s_shc_lock);
+        AcquireSRWLockShared(&s_fpb_lock);
+        have = have || (s_fpb_cap && fpb_slot(key, (u32)hn)->srclen);
+        ReleaseSRWLockShared(&s_fpb_lock);
+        static int nn = 0;
+        if (!have && PS3_LOG_FIRST(nn, 32)) {
+            printf("[d3d12] pixel shader not built ahead: program %016llx, %d instructions, control 0x%X, "
+                   "depth compared on 0x%X, signed", (unsigned long long)rsx_fp_structural_hash(prog, prog_max,
+                   1469598103934665603ull), n, fp_ctrl, dshadow);
+            for (int u = 0; u < 16; u++) if (expand && exp_masks[u]) printf(" t%d:%X", u, exp_masks[u]);
+            printf("%s%c", expand ? "" : " none", 10);
+        }
+    }
     /* With workers, the program is compiled and the pipeline created by one
      * (sj_build), from the description below. */
     const int async = sj_workers() > 0;
@@ -14062,7 +14102,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
                 if (++s_wide_3d_n >= WIDE_SCENE_MIN) s_wide_3d = 1;
             }
         }
-        if (s_wide_3d && (dr->rt_off & DISP_RT_TAG)) vpx[7] = 1.0f;   /* over a scene: see "the screen's edges" */
+        if (s_wide_3d && (dr->rt_off & DISP_RT_TAG)) vpx[7] = 1.0f / s_wide;   /* over a scene: see "the screen's edges" */
         /* A picture in main memory at the display's size, drawn on the display through no camera: the title's studio
          * logos and notices, made for 16:9 and drawn over the whole screen. Its edges come in to the 16:9's. Not a copy
          * of the display the title made itself (a blit snapshot, "Blit snapshots"): that is the picture as drawn here,
@@ -14071,7 +14111,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         if ((dr->rt_off & DISP_RT_TAG) && !(vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) &&
             dr->tex[0].off && dr->tex[0].off < 0xC0000000u && dr->tex[0].w == s_d3d.width && dr->tex[0].h == s_d3d.height &&
             !wide_is_snapshot(dr->tex[0].off, dr->tex[0].w, dr->tex[0].h))
-            vpx[7] = -1.0f;
+            vpx[7] = -1.0f / s_wide;
     }
     if ((FG_INPUTS() || s_ao) && !s_fg.cam_ok && dr && dr->zeta_off && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
         vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) {
@@ -18951,24 +18991,8 @@ static ID3D12PipelineState* fg_obj_pso(int vs_idx)
         s_fg.obj_pso[i].tried = 1;
         s_fg.obj_pso[i].hash = e->hash;
         size_t n = 0;
-        char* raw = e->hlsl ? vp_raw_text(e->hlsl, &n) : NULL;
-        const char* at = raw ? strstr(raw, "    VSOutput Out;\n") : NULL;
-        if (!at) { free(raw); return NULL; }
-        const int c = s_fg.cam_reg, p = s_fg.prev_reg, a = s_fg.prev_attr;
-        char mid[512];
-        const int m = snprintf(mid, sizeof mid,
-            "    o[0] = vp_c[%d] * v[0].x + vp_c[%d] * v[0].y + vp_c[%d] * v[0].z + vp_c[%d] * v[0].w;\n"
-            "    o[7] = o[0];\n"
-            "    o[8] = vp_c[%d] * v[%d].x + vp_c[%d] * v[%d].y + vp_c[%d] * v[%d].z + vp_c[%d] * v[%d].w;\n",
-            c, c + 1, c + 2, c + 3, p, a, p + 1, a, p + 2, a, p + 3, a);
-        const size_t head = (size_t)(at - raw);
-        char* src = (char*)malloc(n + (size_t)m + 1);
-        if (!src) { free(raw); return NULL; }
-        memcpy(src, raw, head);
-        memcpy(src + head, mid, (size_t)m);
-        memcpy(src + head + m, at, n - head + 1);
-        free(raw);
-        n += (size_t)m;
+        char* src = e->hlsl ? vp_motion_text(e->hlsl, &n) : NULL;
+        if (!src) return NULL;
         if (sj_workers() > 0) {
             vs = shc_find(src, n, "vs_5_0");
             if (!vs) s_fg.obj_pso[i].job = sj_submit(src, n, "guest_vp_motion", "vs_5_0", NULL, NULL, 0);

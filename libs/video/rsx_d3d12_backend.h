@@ -122,6 +122,19 @@ int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint
                                          void (*progress)(uint32_t done, uint32_t total),
                                          uint32_t stats[3], char* why, size_t why_len);
 
+/* The driver's own cache filled ahead of play: a pipeline of each vertex program in the shader cache (after a
+ * precompile), and with pixels of each pixel program there and in <shader cache>.dxil.prebuilt, made on `threads`
+ * threads and let go. The driver then has them compiled when the game first draws with them. Those it has already take
+ * no time. progress(done, total) on this thread, 0 from it to stop there. stats: vertex programs, pixel programs,
+ * failed. Returns 0, 1 stopped, or -1 with why. Not with the game running; the process must end by itself, not be
+ * killed, as the driver writes its cache until then. */
+int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done, uint32_t total),
+                          uint32_t stats[3], char* why, size_t why_len);
+
+/* The GPU the settings choose and its driver's version, as text: another one has a cache of its own to fill. 0 if
+ * Windows does not say. No device needed. */
+int rsx_d3d12_driver_id(char* out, size_t n);
+
 /* 1 if <cache>.dxil.prebuilt is of this build's form, the one rsx_d3d12_prebuild_fragment_programs goes on with and
  * the game reads; 0 if it is missing or of another, which the build begins again. No device needed (a launcher's). */
 int rsx_d3d12_prebuilt_current(const char* cache);

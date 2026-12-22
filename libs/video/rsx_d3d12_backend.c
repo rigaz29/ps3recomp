@@ -1442,7 +1442,7 @@ typedef struct ShProg { u64 id; u32 len; u32 mark; const u8* p; } ShProg;
 /* ShProg.mark: shc_fold_start's, while it looks at the pipelines (DROP, KEEP), and what it leaves out of the pack
  * (GONE): a program it left out that a draw uses again goes back onto the journal (shp_put, shc_keep,
  * d3d_compile_cached), else the pipelines made with it would name a program the next start does not have. */
-#define SHP_DROP     0x10u          /* a pixel program of old pipelines */
+#define SHP_DROP     0x10u          /* a program of old pipelines, or an old fetch text's */
 #define SHP_KEEP     0x20u          /* a program of a pipeline it keeps */
 #define SHP_GONE     0x40u          /* left out of the last pack, and not used since */
 typedef struct { u64 key; u32 srclen; ShProg* prog; } ShaderCacheEntry;
@@ -1486,6 +1486,10 @@ static PsocRec* s_psoc_recs;
  * nor an earlier dynamic form's (2: the alpha test still compiled in). */
 #define PSOC_VERSION     1u
 #define PSOC_VERSION_DYN (1u + FP_DYN_FORM)
+/* In that first word's second byte, for a pipeline whose vertex program fetches its own attributes (no input layout):
+ * the fetch text's form (VP_RAW_FORM), 0 before it had one. */
+#define PSOC_RAW_SHIFT   8
+#define VP_RAW_FORM      1u
 static u32 psoc_rec_tag(const PsocRec* r)
 {
     u32 v = 0;
@@ -1493,6 +1497,13 @@ static u32 psoc_rec_tag(const PsocRec* r)
     return v;
 }
 static u32 s_psoc_nrecs, s_psoc_rcap;
+static int psoc_rec_raw_old(const PsocRec* r);
+/* A pipeline no session asks for again: of the pixel shaders' other form while the new one is on (dyn), or with an old
+ * fetch text in its vertex program. */
+static int psoc_rec_gone(const PsocRec* r, int dyn)
+{
+    return (dyn && (psoc_rec_tag(r) & 0xFFu) != PSOC_VERSION_DYN) || psoc_rec_raw_old(r);
+}
 
 /* D3D12_SHADER_OPT=0|1|2|3|skip: the D3DCompile optimisation level for guest
  * programs (default 1, D3DCompile's own default). */
@@ -1923,7 +1934,7 @@ typedef struct {
     ShProg** progs; u32 nprog;
     ShaderCacheEntry* srcs; u32 nsrc;
     u32* pipes; u32 npipe;          /* which of s_psoc_recs' first entries, which no one changes, it keeps */
-    u32 drop_pipes, drop_progs;     /* left out: the old pixel shaders' (shc_fold_start) */
+    u32 drop_pipes, drop_progs;     /* left out: the old shaders' (shc_fold_start) */
     u64 jid, jlen;                  /* the journal, and how long it was */
     int old_pso;                    /* <pack>.pso was read and goes */
     int inline_;                    /* on the caller's thread (the precompile), not one of its own */
@@ -2007,7 +2018,7 @@ static DWORD WINAPI shc_fold(LPVOID arg)
         }
         char left[128] = "";
         if (F->drop_pipes || F->drop_progs)
-            snprintf(left, sizeof left, "; left out, the old pixel shaders': %u pipelines, %u programs",
+            snprintf(left, sizeof left, "; left out, the old shaders': %u pipelines, %u programs",
                      F->drop_pipes, F->drop_progs);
         fprintf(stderr, "[d3d12] shader cache packed (%s): %u programs, %u sources, %u pipelines, "
                         "%.1f MB in %.1f MB, %.1f s%s%c", F->why, F->nprog, F->nsrc, F->npipe,
@@ -2034,16 +2045,19 @@ static void shc_fold_start(const char* why, int old_pso, u64 jlen, int wait)
          * programs only they had, with the sources that name them: no draw asks for them again. On a store of 1,787 pipelines (2026-11-18) all were old: the start's build took
          * 57 s and 918 MB more for them with a cold driver cache; 886 programs went with them. The vertex programs
          * and everything else stay; with it off, all of it. */
-        const int drop = fp_dyn_on();
+        /* The same for the vertex programs with an old fetch text (VP_RAW_FORM) and their pipelines, the setting on or
+         * off; those no pipeline had, the precompile has marked (rsx_d3d12_precompile_vertex_programs). */
+        const int dyn = fp_dyn_on();
         for (u32 r = 0; r < s_psoc_nrecs; r++) {
-            ShProg* ps = drop ? shp_get(s_psoc_recs[r].ps) : NULL;
-            if (drop && psoc_rec_tag(&s_psoc_recs[r]) != PSOC_VERSION_DYN) {
-                if (ps) ps->mark |= SHP_DROP;
+            ShProg* ps = shp_get(s_psoc_recs[r].ps);
+            ShProg* vs = shp_get(s_psoc_recs[r].vs);
+            if (psoc_rec_gone(&s_psoc_recs[r], dyn)) {
+                if (ps && dyn && (psoc_rec_tag(&s_psoc_recs[r]) & 0xFFu) != PSOC_VERSION_DYN) ps->mark |= SHP_DROP;
+                if (vs && psoc_rec_raw_old(&s_psoc_recs[r])) vs->mark |= SHP_DROP;
                 F->drop_pipes++;
                 continue;
             }
             F->pipes[F->npipe++] = r;
-            ShProg* vs = drop ? shp_get(s_psoc_recs[r].vs) : NULL;
             if (vs) vs->mark |= SHP_KEEP;
             if (ps) ps->mark |= SHP_KEEP;
         }
@@ -2279,6 +2293,23 @@ static void fpb_open(void)
     printf("[d3d12] pixel shaders built ahead: %u in %s%c", s_fpb_n, s_fpb_path, 10);
 }
 
+/* An entry's program out of the file, or NULL. */
+static ID3DBlob* fpb_load(HANDLE h, const FpbEnt* e)
+{
+    void* packed = malloc(e->plen);
+    ID3DBlob* b = NULL;
+    if (packed && fpb_read_at(h, e->off, packed, e->plen) && SUCCEEDED(D3DCreateBlob(e->rawlen, &b)) && b) {
+        ZSTD_DCtx* dc = ZSTD_createDCtx();
+        const size_t r = !dc ? (size_t)-1
+            : s_fpb_ddict ? ZSTD_decompress_usingDDict(dc, b->lpVtbl->GetBufferPointer(b), e->rawlen, packed, e->plen, s_fpb_ddict)
+                          : ZSTD_decompressDCtx(dc, b->lpVtbl->GetBufferPointer(b), e->rawlen, packed, e->plen);
+        if (dc) ZSTD_freeDCtx(dc);
+        if (ZSTD_isError(r) || r != e->rawlen) { b->lpVtbl->Release(b); b = NULL; }
+    }
+    free(packed);
+    return b;
+}
+
 /* A program built ahead for this source, or NULL. Any thread. */
 static ID3DBlob* fpb_find(u64 key, u32 srclen)
 {
@@ -2297,17 +2328,7 @@ static ID3DBlob* fpb_find(u64 key, u32 srclen)
     const HANDLE h = s_fpb_h;
     ReleaseSRWLockExclusive(&s_fpb_lock);
     if (!e.srclen) { InterlockedIncrement(&s_fpb_misses); return NULL; }
-    void* packed = malloc(e.plen);
-    ID3DBlob* b = NULL;
-    if (packed && fpb_read_at(h, e.off, packed, e.plen) && SUCCEEDED(D3DCreateBlob(e.rawlen, &b)) && b) {
-        ZSTD_DCtx* dc = ZSTD_createDCtx();
-        const size_t r = !dc ? (size_t)-1
-            : s_fpb_ddict ? ZSTD_decompress_usingDDict(dc, b->lpVtbl->GetBufferPointer(b), e.rawlen, packed, e.plen, s_fpb_ddict)
-                          : ZSTD_decompressDCtx(dc, b->lpVtbl->GetBufferPointer(b), e.rawlen, packed, e.plen);
-        if (dc) ZSTD_freeDCtx(dc);
-        if (ZSTD_isError(r) || r != e.rawlen) { b->lpVtbl->Release(b); b = NULL; }
-    }
-    free(packed);
+    ID3DBlob* b = fpb_load(h, &e);
     if (!b) { InterlockedIncrement(&s_fpb_misses); return NULL; }
     const LONG n = InterlockedIncrement(&s_fpb_hits);
     if (n == 1 || !(n & (n - 1)))
@@ -2762,7 +2783,9 @@ static u32 psoc_state_bytes(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, int db
     if (pd->pRootSignature != s_d3d.vp_root_sig || pd->InputLayout.NumElements > 16 ||
         pd->StreamOutput.NumEntries || pd->CachedPSO.CachedBlobSizeInBytes)
         return 0;
-    psoc_u32(b, &n, fp_dyn_on() ? PSOC_VERSION_DYN : PSOC_VERSION); psoc_u32(b, &n, (u32)dbt);
+    psoc_u32(b, &n, (fp_dyn_on() ? PSOC_VERSION_DYN : PSOC_VERSION) |
+                    (pd->InputLayout.NumElements ? 0u : VP_RAW_FORM << PSOC_RAW_SHIFT));
+    psoc_u32(b, &n, (u32)dbt);
     const D3D12_BLEND_DESC* bl = &pd->BlendState;
     psoc_u32(b, &n, (u32)bl->AlphaToCoverageEnable); psoc_u32(b, &n, (u32)bl->IndependentBlendEnable);
     for (int r = 0; r < 8; r++) {
@@ -2819,7 +2842,7 @@ static int psoc_state_read(const u8* b, u32 n, D3D12_GRAPHICS_PIPELINE_STATE_DES
     u32 o = 0;
 #define PSOC_RD() (o + 4u <= n ? (o += 4u, *(const u32*)(b + o - 4u)) : (o = n + 1u, 0u))
     memset(pd, 0, sizeof *pd);
-    const u32 ver = PSOC_RD();
+    const u32 ver = PSOC_RD() & 0xFFu;   /* the fetch text's form: psoc_rec_raw_old */
     if (ver != PSOC_VERSION && ver != PSOC_VERSION_DYN) return 0;   /* an earlier dynamic form's: not built */
     *dbt = (int)PSOC_RD();
     D3D12_BLEND_DESC* bl = &pd->BlendState;
@@ -2872,6 +2895,17 @@ static int psoc_state_read(const u8* b, u32 n, D3D12_GRAPHICS_PIPELINE_STATE_DES
 #undef PSOC_RD
     pd->pRootSignature = s_d3d.vp_root_sig;
     return o == n;
+}
+
+/* The pipeline's vertex program fetches its attributes with a text of another form than this build's. */
+static int psoc_rec_raw_old(const PsocRec* r)
+{
+    if (psoc_rec_tag(r) >> PSOC_RAW_SHIFT == VP_RAW_FORM) return 0;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+    D3D12_INPUT_ELEMENT_DESC il[16];
+    char names[16][16];
+    int dbt = 0;
+    return psoc_state_read(r->st, r->stn, &pd, il, names, &dbt) && !pd.InputLayout.NumElements;
 }
 
 static u64 psoc_key(const char* hlsl, size_t hn, const void* vs, size_t vn, const u8* st, u32 stn)
@@ -3196,15 +3230,18 @@ static void psoc_start(void)
     const char* mx = getenv("D3D12_PSO_CACHE_MAX");
     if (mx && atoi(mx) > 0) s_psoc_max = (u32)atoi(mx);
     s_psoc_now = (u32)time(NULL);
-    /* The pipelines of the pixel shaders' other form stay out of the table and the build: no draw of this session asks
-     * for them (fp_dyn_on). The old ones go from the store at its next fold (shc_fold_start), started now. */
+    /* The pipelines of the pixel shaders' other form (fp_dyn_on) and of an old fetch text stay out of the table and the
+     * build: no draw of this session asks for them. The old ones go from the store at its next fold (shc_fold_start),
+     * started now. */
     const int dyn = fp_dyn_on();
-    u32 other = 0;
+    u32 other = 0, gone = 0;
     s_psoc_want = (u8*)malloc((size_t)s_psoc_nrecs + 1);
     if (s_psoc_want)
         for (u32 r = 0; r < s_psoc_nrecs; r++) {
-            s_psoc_want[r] = (u8)(psoc_rec_tag(&s_psoc_recs[r]) == (dyn ? PSOC_VERSION_DYN : PSOC_VERSION));
+            const int old = psoc_rec_gone(&s_psoc_recs[r], dyn);
+            s_psoc_want[r] = (u8)(!old && (psoc_rec_tag(&s_psoc_recs[r]) & 0xFFu) == (dyn ? PSOC_VERSION_DYN : PSOC_VERSION));
             other += !s_psoc_want[r];
+            gone += (u32)old;
         }
     AcquireSRWLockExclusive(&s_psoc_lock);
     for (u32 r = 0; r < s_psoc_nrecs && psoc_room(); r++) {
@@ -3219,13 +3256,13 @@ static void psoc_start(void)
     fprintf(stderr, "[d3d12] pipeline cache: %u pipelines to build on %d threads%s%c", want, nt,
             want && psoc_wait_on() ? ", the title waits for them" : "", 10);
     if (other) {
-        fprintf(stderr, "[d3d12] pipeline cache: %u of the %s pixel shaders' pipelines left out (graphics.shader_prebuild "
-                        "%s)%c", other, dyn ? "old" : "new", dyn ? "on" : "off", 10);
+        fprintf(stderr, "[d3d12] pipeline cache: %u pipelines of other shaders left out, %u of them of old ones "
+                        "(graphics.shader_prebuild %s)%c", other, gone, dyn ? "on" : "off", 10);
         AcquireSRWLockExclusive(&s_shc_lock);
-        if (dyn && !s_shc_why && !s_shc_ro && s_shc_file) {   /* shc_open's fold, if it made one, left them out */
+        if (gone && !s_shc_why && !s_shc_ro && s_shc_file) {   /* shc_open's fold, if it made one, left them out */
             u64 jl = 0;
             if (fflush(s_shc_file) == 0 && _fseeki64(s_shc_file, 0, SEEK_END) == 0) jl = (u64)_ftelli64(s_shc_file);
-            shc_fold_start("the old pixel shaders", 0, jl, 0);
+            shc_fold_start("old shaders", 0, jl, 0);
         }
         ReleaseSRWLockExclusive(&s_shc_lock);
     }
@@ -3997,6 +4034,39 @@ static void bb_release(void)
     }
 }
 
+/* graphics.gpu (D3D12_GPU): the order in which the adapters are tried. */
+static DXGI_GPU_PREFERENCE gpu_preference(void)
+{
+    return getenv("CELLMARK_IGPU") ||
+                   ps3_settings_ieq(ps3_settings_str("graphics", "gpu", "D3D12_GPU", "discrete"), "integrated")
+        ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
+        : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+}
+
+int rsx_d3d12_driver_id(char* out, size_t n)
+{
+    int ok = 0;
+    IDXGIFactory6* f = NULL;
+    if (n) out[0] = 0;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory6, (void**)&f)) || !f) return 0;
+    IDXGIAdapter1* a = NULL;
+    const DXGI_GPU_PREFERENCE pref = gpu_preference();
+    for (UINT i = 0; !ok && f->lpVtbl->EnumAdapterByGpuPreference(f, i, pref, &IID_IDXGIAdapter1, (void**)&a) == S_OK; i++) {
+        DXGI_ADAPTER_DESC1 d;
+        LARGE_INTEGER v;
+        v.QuadPart = 0;
+        if (SUCCEEDED(a->lpVtbl->GetDesc1(a, &d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+            a->lpVtbl->CheckInterfaceSupport(a, &IID_IDXGIDevice, &v);
+            snprintf(out, n, "%04X:%04X %u.%u.%u.%u", d.VendorId, d.DeviceId, (unsigned)HIWORD(v.HighPart),
+                     (unsigned)LOWORD(v.HighPart), (unsigned)HIWORD(v.LowPart), (unsigned)LOWORD(v.LowPart));
+            ok = 1;
+        }
+        a->lpVtbl->Release(a);
+    }
+    f->lpVtbl->Release(f);
+    return ok;
+}
+
 /* The device (s_d3d.device), 0 on success. On a dual-GPU laptop a NULL adapter
  * usually lands on the integrated GPU; explicitly pick the high-performance
  * (discrete) adapter via IDXGIFactory6. graphics.gpu = integrated (D3D12_GPU)
@@ -4009,10 +4079,7 @@ static int d3d_device_create(IDXGIFactory4* factory)
     IDXGIFactory6* factory6 = NULL;
     if (SUCCEEDED(factory->lpVtbl->QueryInterface(
             factory, &IID_IDXGIFactory6, (void**)&factory6))) {
-        DXGI_GPU_PREFERENCE pref = getenv("CELLMARK_IGPU") ||
-                                   ps3_settings_ieq(ps3_settings_str("graphics", "gpu", "D3D12_GPU", "discrete"), "integrated")
-            ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
-            : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+        const DXGI_GPU_PREFERENCE pref = gpu_preference();
         IDXGIAdapter1* adapter = NULL;
         for (UINT ai = 0; factory6->lpVtbl->EnumAdapterByGpuPreference(
                  factory6, ai, pref, &IID_IDXGIAdapter1, (void**)&adapter)
@@ -4055,6 +4122,78 @@ static int d3d_device_create(IDXGIFactory4* factory)
         printf("[D3D12] Device created on default adapter (feature level 11.0)\n");
     }
     return 0;
+}
+
+/* The guest pipelines' root signature (s_d3d.vp_root_sig). The driver's cache is keyed by it too, so what fills that
+ * cache ahead of play (rsx_d3d12_warm_driver) makes its pipelines with this one. */
+static void vp_root_sig_make(void)
+{
+    /* SRV table t0-t15, one register per RSX texture unit; the hardcoded
+     * atlas/colour PSs use only t0 and are unaffected. */
+    D3D12_DESCRIPTOR_RANGE srv_range[3] = {{0}};
+    srv_range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range[0].NumDescriptors = VP_TEX_UNITS;
+    srv_range[0].BaseShaderRegister = 0;
+    srv_range[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    /* RSX_FP_DYNAMIC: the same sixteen descriptors again as t0-t15 of spaces 1 and 2,
+     * which a program's helpers read as TextureCube and Texture3D. */
+    for (int _r = 1; _r < 3; _r++) {
+        srv_range[_r] = srv_range[0];
+        srv_range[_r].RegisterSpace = (UINT)_r;
+        srv_range[_r].OffsetInDescriptorsFromTableStart = 0;
+    }
+
+    D3D12_ROOT_PARAMETER rp[5 + VP_TEX_UNITS] = {0};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank */
+    rp[0].Descriptor.ShaderRegister = 0;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[1].DescriptorTable.NumDescriptorRanges = fp_dyn_on() ? 3 : 1;
+    rp[1].DescriptorTable.pDescriptorRanges = srv_range;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b1 = FP texscale */
+    rp[2].Descriptor.ShaderRegister = 1;
+    rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;   /* t8 = raw vertex bytes (VS) */
+    rp[3].Descriptor.ShaderRegister = 8;
+    rp[3].Descriptor.RegisterSpace = 0;
+    rp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    rp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;   /* b2 = segment header */
+    rp[4].Constants.ShaderRegister = 2;
+    rp[4].Constants.Num32BitValues = 1;
+    rp[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+
+    /* s0-s15: one sampler table per unit, filled per draw from the guest's
+     * TEXTURE_ADDRESS/FILTER/CONTROL0 (vp_sampler). These were four static
+     * samplers -- s0 point/clamp for the dbgfont atlas, s1-s3 linear/wrap --
+     * so every unit-0 texture was point-sampled and clamped whatever the
+     * title asked for: God of War HD's soldiers wrap their texture atlas
+     * (v up to ~2) and drew transparent-black from its clamped bottom row.
+     * Units without guest state keep those two defaults. */
+    D3D12_DESCRIPTOR_RANGE samp_range[VP_TEX_UNITS] = {0};
+    for (int _s = 0; _s < VP_TEX_UNITS; _s++) {
+        samp_range[_s].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        samp_range[_s].NumDescriptors = 1;
+        samp_range[_s].BaseShaderRegister = (UINT)_s;
+        rp[5 + _s].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[5 + _s].DescriptorTable.NumDescriptorRanges = 1;
+        rp[5 + _s].DescriptorTable.pDescriptorRanges = &samp_range[_s];
+        rp[5 + _s].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC rd = {0};
+    rd.NumParameters = 5 + VP_TEX_UNITS; rd.pParameters = rp;
+    rd.NumStaticSamplers = 0; rd.pStaticSamplers = NULL;
+    rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
+    const HRESULT hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+    if (SUCCEEDED(hr)) {
+        s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
+            sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
+            &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
+        sig->lpVtbl->Release(sig);
+    } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 }
 
 /* Once the view's size is known. A temporal upscaler and frame generation take no render larger
@@ -4836,72 +4975,7 @@ static int init_d3d12(u32 width, u32 height)
      * game uploads its VP microcode (render_frame).
      * ---------------------------------------------------------------*/
     {
-        /* SRV table t0-t15, one register per RSX texture unit; the hardcoded
-         * atlas/colour PSs use only t0 and are unaffected. */
-        D3D12_DESCRIPTOR_RANGE srv_range[3] = {{0}};
-        srv_range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srv_range[0].NumDescriptors = VP_TEX_UNITS;
-        srv_range[0].BaseShaderRegister = 0;
-        srv_range[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-        /* RSX_FP_DYNAMIC: the same sixteen descriptors again as t0-t15 of spaces 1 and 2,
-         * which a program's helpers read as TextureCube and Texture3D. */
-        for (int _r = 1; _r < 3; _r++) {
-            srv_range[_r] = srv_range[0];
-            srv_range[_r].RegisterSpace = (UINT)_r;
-            srv_range[_r].OffsetInDescriptorsFromTableStart = 0;
-        }
-
-        D3D12_ROOT_PARAMETER rp[5 + VP_TEX_UNITS] = {0};
-        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank */
-        rp[0].Descriptor.ShaderRegister = 0;
-        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        rp[1].DescriptorTable.NumDescriptorRanges = fp_dyn_on() ? 3 : 1;
-        rp[1].DescriptorTable.pDescriptorRanges = srv_range;
-        rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b1 = FP texscale */
-        rp[2].Descriptor.ShaderRegister = 1;
-        rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;   /* t8 = raw vertex bytes (VS) */
-        rp[3].Descriptor.ShaderRegister = 8;
-        rp[3].Descriptor.RegisterSpace = 0;
-        rp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-        rp[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;   /* b2 = segment header */
-        rp[4].Constants.ShaderRegister = 2;
-        rp[4].Constants.Num32BitValues = 1;
-        rp[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-
-        /* s0-s15: one sampler table per unit, filled per draw from the guest's
-         * TEXTURE_ADDRESS/FILTER/CONTROL0 (vp_sampler). These were four static
-         * samplers -- s0 point/clamp for the dbgfont atlas, s1-s3 linear/wrap --
-         * so every unit-0 texture was point-sampled and clamped whatever the
-         * title asked for: God of War HD's soldiers wrap their texture atlas
-         * (v up to ~2) and drew transparent-black from its clamped bottom row.
-         * Units without guest state keep those two defaults. */
-        D3D12_DESCRIPTOR_RANGE samp_range[VP_TEX_UNITS] = {0};
-        for (int _s = 0; _s < VP_TEX_UNITS; _s++) {
-            samp_range[_s].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-            samp_range[_s].NumDescriptors = 1;
-            samp_range[_s].BaseShaderRegister = (UINT)_s;
-            rp[5 + _s].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            rp[5 + _s].DescriptorTable.NumDescriptorRanges = 1;
-            rp[5 + _s].DescriptorTable.pDescriptorRanges = &samp_range[_s];
-            rp[5 + _s].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        }
-
-        D3D12_ROOT_SIGNATURE_DESC rd = {0};
-        rd.NumParameters = 5 + VP_TEX_UNITS; rd.pParameters = rp;
-        rd.NumStaticSamplers = 0; rd.pStaticSamplers = NULL;
-        rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-        ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
-        hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
-        if (SUCCEEDED(hr)) {
-            s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
-                sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
-                &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
-            sig->lpVtbl->Release(sig);
-        } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
+        vp_root_sig_make();
 
         /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -9327,57 +9401,47 @@ static int vp_get_vs(const rsx_state* st)
  * enabled) and vp_fk[i] = the attribute's constant register, which also fills
  * the components past comps. Same text otherwise, so the two variants run the
  * same program. */
+/* The text decides what the driver pays for the program, and it paid 580 ms of a core for it here (RX 6700 XT, AMD's
+ * driver of 2026-12) against 30 ms for the same program with its attributes as inputs. That was a format switch with
+ * its loads in it for each component, called from a loop that wrote v[] by a changing index. Without the loop 4 times
+ * less; with the fetch below, which reads the attribute's dwords once and converts them every way before it picks one,
+ * and no loop, 15 times less, in the same time in DXC. It never reads past the attribute's last dword. Checked against
+ * the old one over 50 million fetches of random bytes, every type, length and alignment: the same bits, on the GPU and
+ * on WARP (docs/notes/2026-12-22-driver-cache-warm.md of Ascension-R). VP_RAW_FORM goes up with the text, so that the
+ * old one's pipelines leave the store (psoc_rec_gone). */
 static const char s_vp_raw_hlsl[] =
     "ByteAddressBuffer vp_raw : register(t8);\n"
     "cbuffer VPRawSeg : register(b2) { uint vp_seg; };\n"
-    "uint vp_ld(uint a) {\n"
-    "    uint b = a & ~3u; uint s = (a & 3u) * 8u; uint lo = vp_raw.Load(b);\n"
-    "    if (s == 0u) return lo;\n"
-    "    return (lo >> s) | (vp_raw.Load(b + 4u) << (32u - s));\n"
-    "}\n"
-    "uint vp_be32(uint a) { uint x = vp_ld(a);\n"
-    "    return (x << 24) | ((x << 8) & 0xFF0000u) | ((x >> 8) & 0xFF00u) | (x >> 24); }\n"
-    "uint vp_be16(uint a) { uint x = vp_ld(a); return ((x & 0xFFu) << 8) | ((x >> 8) & 0xFFu); }\n"
-    "int vp_s16(uint a) { return ((int)(vp_be16(a) << 16)) >> 16; }\n"
     "float vp_half(uint h) {\n"
     "    uint s = (h >> 15) << 31; uint e = (h >> 10) & 31u; uint m = h & 1023u;\n"
     "    uint f = (e == 0u) ? s : ((e == 31u) ? (s | 0x7F800000u | (m << 13))\n"
     "                                         : (s | ((e + 112u) << 23) | (m << 13)));\n"
     "    return asfloat(f);\n"
     "}\n"
-    /* vp_vs_raw calls this from one loop over the inputs the program reads.
-     * Inlined once per input, with the format switch unrolled over four
-     * components, the shader was ~54 KB of bytecode and FXC took 0.7-0.9 s
-     * over it, a stall on the drain thread at the program's first draw; from
-     * the loop, ~22-25 KB and 0.4-0.45 s. The components stay unrolled: a
-     * second loop over them, writing a local array, compiled faster again
-     * but drew some programs wrong (God of War HD's HUD shrank to a few
-     * pixels), two nested loops over indexable temporaries. */
+    "uint4 vp_sw32(uint4 x) { return (x << 24) | ((x << 8) & 0xFF0000u) | ((x >> 8) & 0xFF00u) | (x >> 24); }\n"
     "float4 vp_fetch(uint i, uint vid) {\n"
     "    float4 r = vp_fk[i];\n"
     "    uint4 d = vp_fa[i];\n"
     "    if (d.w == 0u) return r;\n"
     "    uint a = vp_raw.Load(vp_seg + i * 4u) + vid * d.y;\n"
     "    uint t = d.z & 15u; uint c = d.z >> 4;\n"
-    "    if (t == 6u) {\n"
-    "        uint w = vp_be32(a);\n"
-    "        return float4((float)(((int)(w << 21)) >> 21) / 1023.0,\n"
-    "                      (float)(((int)(w << 10)) >> 21) / 1023.0,\n"
-    "                      (float)(((int)w) >> 22) / 511.0, 1.0);\n"
-    "    }\n"
-    "    [unroll] for (uint k = 0u; k < 4u; k++) {\n"
-    "        if (k < c) {\n"
-    "            float f;\n"
-    "            if (t == 3u)      f = vp_half(vp_be16(a + k * 2u));\n"
-    "            else if (t == 4u) f = (float)(vp_ld(a + k) & 0xFFu) / 255.0;\n"
-    "            else if (t == 7u) f = (float)(vp_ld(a + k) & 0xFFu);\n"
-    "            else if (t == 1u) f = (float)vp_s16(a + k * 2u) / 32767.0;\n"
-    "            else if (t == 5u) f = (float)vp_s16(a + k * 2u);\n"
-    "            else              f = asfloat(vp_be32(a + k * 4u));\n"
-    "            r[k] = f;\n"
-    "        }\n"
-    "    }\n"
-    "    return r;\n"
+    "    uint es = (t == 4u || t == 7u) ? 1u : ((t == 1u || t == 3u || t == 5u) ? 2u : 4u);\n"
+    "    uint nb = t == 6u ? 4u : es * c;\n"
+    "    uint b = a & ~3u; uint s = (a & 3u) * 8u;\n"
+    "    uint e = (a + nb - 1u) & ~3u;\n"
+    "    uint4 q = uint4(vp_raw.Load(b), vp_raw.Load(min(b + 4u, e)), vp_raw.Load(min(b + 8u, e)), vp_raw.Load(min(b + 12u, e)));\n"
+    "    uint q4 = vp_raw.Load(min(b + 16u, e));\n"
+    "    uint4 w = s == 0u ? q : ((q >> s) | (uint4(q.yzw, q4) << (32u - s)));\n"
+    "    uint4 x4 = vp_sw32(w);\n"
+    "    uint4 x2 = uint4(x4.x >> 16, x4.x & 0xFFFFu, x4.y >> 16, x4.y & 0xFFFFu);\n"
+    "    uint4 x1 = uint4(w.x & 0xFFu, (w.x >> 8) & 0xFFu, (w.x >> 16) & 0xFFu, w.x >> 24);\n"
+    "    float4 s2 = (float4)(((int4)(x2 << 16)) >> 16);\n"
+    "    float4 b1 = (float4)x1;\n"
+    "    float4 hf = float4(vp_half(x2.x), vp_half(x2.y), vp_half(x2.z), vp_half(x2.w));\n"
+    "    float4 f = t == 3u ? hf : t == 4u ? b1 / 255.0 : t == 7u ? b1 : t == 1u ? s2 / 32767.0 : t == 5u ? s2 : asfloat(x4);\n"
+    "    if (t == 6u) return float4((float)(((int)(x4.x << 21)) >> 21) / 1023.0, (float)(((int)(x4.x << 10)) >> 21) / 1023.0,\n"
+    "                               (float)(((int)x4.x) >> 22) / 511.0, 1.0);\n"
+    "    return float4(c > 0u ? f.x : r.x, c > 1u ? f.y : r.y, c > 2u ? f.z : r.z, c > 3u ? f.w : r.w);\n"
     "}\n";
 
 /* The entry's vertex shader, taking over a finished worker build: NULL while
@@ -9422,34 +9486,19 @@ static char* vp_raw_text(const char* src, size_t* len)
     cb += sizeof cb_end - 1;
     VP_RAW_PUT(cb, (size_t)(v0 - cb));
     v1 += sizeof v_last - 1;
-    /* Fetch the inputs the program reads (the decompiler names them with
-     * constant indexes, v[3]), in one loop, so FXC sees vp_fetch once. */
-    {
-        char list[128] = "", line[256];
-        int nused = 0;
-        for (int i = 0; i < 16; i++) {
-            char tok[8];
-            snprintf(tok, sizeof tok, "v[%d]", i);
-            int used = 0;
-            for (const char* p = strstr(v1, tok); p && !used; p = strstr(p + 1, tok)) {
-                const char c = p == v1 ? ' ' : p[-1];   /* not the tail of another name */
-                used = !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
-            }
-            if (used) {
-                const size_t l = strlen(list);
-                snprintf(list + l, sizeof list - l, "%s%du", nused ? ", " : "", i);
-                nused++;
-            }
+    /* Each input the program reads (the decompiler names them with constant indexes, v[3]) by a call of its own, the
+     * others their constant. */
+    for (int i = 0; i < 16; i++) {
+        char tok[8], line[64];
+        snprintf(tok, sizeof tok, "v[%d]", i);
+        int used = 0;
+        for (const char* p = strstr(v1, tok); p && !used; p = strstr(p + 1, tok)) {
+            const char c = p == v1 ? ' ' : p[-1];   /* not the tail of another name */
+            used = !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
         }
-        static const char init[] = "    [unroll] for (uint _q = 0u; _q < 16u; _q++) v[_q] = vp_fk[_q];\n";
-        VP_RAW_PUT(init, sizeof init - 1);
-        if (nused) {
-            const int n = snprintf(line, sizeof line,
-                "    { static const uint vp_used[%d] = { %s };\n"
-                "      [loop] for (uint _u = 0u; _u < %du; _u++) { const uint _i = vp_used[_u];"
-                " v[_i] = vp_fetch(_i, input.vid); } }\n", nused, list, nused);
-            VP_RAW_PUT(line, (size_t)n);
-        }
+        const int n = used ? snprintf(line, sizeof line, "    v[%d] = vp_fetch(%du, input.vid);\n", i, i)
+                           : snprintf(line, sizeof line, "    v[%d] = vp_fk[%d];\n", i, i);
+        VP_RAW_PUT(line, (size_t)n);
     }
     VP_RAW_PUT(v1, strlen(v1));
 #undef VP_RAW_PUT
@@ -9490,6 +9539,33 @@ static DWORD WINAPI pc_worker(LPVOID arg)
         if (e) e->lpVtbl->Release(e);
         InterlockedIncrement(&s_pc_done);
     }
+    return 0;
+}
+
+/* What a compiled program is: 0 pixel, 1 vertex, 5 compute (its version token's), -1 unknown. */
+static int shader_kind(const u8* p, u32 n)
+{
+    u32 parts, v;
+    if (n < 36 || memcmp(p, "DXBC", 4)) return -1;
+    memcpy(&parts, p + 28, 4);
+    for (u32 i = 0; i < parts && 36 + 4 * i <= n; i++) {
+        u32 o;
+        memcpy(&o, p + 32 + 4 * i, 4);
+        if (o > n || n - o < 12) return -1;
+        if (memcmp(p + o, "DXIL", 4) && memcmp(p + o, "SHEX", 4) && memcmp(p + o, "SHDR", 4)) continue;
+        memcpy(&v, p + o + 8, 4);
+        return (int)(v >> 16);
+    }
+    return -1;
+}
+
+/* A vertex program that takes SV_VertexID, as those that fetch their own attributes do. */
+static int shader_reads_vertex_id(const u8* p, u32 n)
+{
+    static const char id[] = "SV_VertexID";
+    if (shader_kind(p, n) != 1) return 0;
+    for (const u8* q = p; (q = (const u8*)memchr(q, 'S', (size_t)(p + n - q))) != NULL; q++)
+        if ((size_t)(p + n - q) >= sizeof id - 1 && !memcmp(q, id, sizeof id - 1)) return 1;
     return 0;
 }
 
@@ -9570,7 +9646,6 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
         free(raw);
     }
     free(words);
-    free(keys);
 
     /* Compiled as a draw's would be (d3d_compile_cached), on the threads. */
     const int nt = threads < 1 ? 1 : threads > 32 ? 32 : threads;
@@ -9598,14 +9673,166 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
     /* Packed, on this thread: what was compiled, and whatever the cache was
      * waiting to pack (the files from before the store, a grown journal). */
     AcquireSRWLockExclusive(&s_shc_lock);
-    if (stats[0] || s_shc_why) {
+    /* The programs that fetch their own attributes and are not of this batch's texts were compiled from an old fetch
+     * text (VP_RAW_FORM): they go, or a pipeline of this form keeps them (shc_fold_start). One of a program that is not
+     * in the title's files goes with them, and is compiled again if a draw needs it. */
+    u32 old = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (u32 i = 0; i < s_shc_cap; i++) {
+            const ShaderCacheEntry* e = &s_shc[i];
+            if (!e->prog || !shader_reads_vertex_id(e->prog->p, e->prog->len)) continue;
+            const u64 key = e->key ^ (u64)e->srclen * 0x9E3779B97F4A7C15ull;
+            u32 slot = (u32)(key ^ (key >> 32)) & (kcap - 1);
+            while (keys[slot] && keys[slot] != key) slot = (slot + 1) & (kcap - 1);
+            if (!pass && !keys[slot]) e->prog->mark |= SHP_DROP;
+            if (pass && keys[slot]) e->prog->mark &= ~SHP_DROP;   /* two texts, one program */
+        }
+    for (u32 i = 0; i < s_shp_n; i++) old += (s_shp_list[i]->mark & SHP_DROP) != 0;
+    free(keys);
+    if (stats[0] || s_shc_why || old) {
         u64 jl = 0;
         if (s_shc_file && fflush(s_shc_file) == 0 && _fseeki64(s_shc_file, 0, SEEK_END) == 0)
             jl = (u64)_ftelli64(s_shc_file);
-        shc_fold_start(stats[0] ? "precompiled" : s_shc_why, s_shc_old_pso, jl, 1);
+        shc_fold_start(stats[0] ? "precompiled" : s_shc_why ? s_shc_why : "old shaders", s_shc_old_pso, jl, 1);
     }
     ReleaseSRWLockExclusive(&s_shc_lock);
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * The driver's own cache, filled ahead of play (rsx_d3d12_warm_driver)
+ *
+ * DXIL is not what the GPU runs: the driver compiles each program again, the
+ * first time a pipeline has it, and keeps the result in a cache of its own,
+ * by the program and the root signature, and a pixel program by the number of
+ * render targets too (RX 6700 XT, AMD's driver of 2026-12: not by the other
+ * stage, the rest of the state or the input layout). One target here: one in
+ * eight of God of War: Ascension's is drawn with two, and is left to play.
+ * So a pipeline of each program with a small partner, made and let go, is all
+ * it takes, on as many threads as there are (docs/notes/2026-12-22-driver-
+ * cache-warm.md of Ascension-R). The driver writes its cache behind the
+ * creates, up to the process's end.
+ * -----------------------------------------------------------------------*/
+typedef struct { const u8* p; u32 len; FpbEnt e; } WdJob;   /* a program of the store, or (p NULL) of the .prebuilt file */
+static WdJob* s_wd_jobs;
+static LONG s_wd_n, s_wd_nvs;                   /* the vertex programs first */
+static volatile LONG s_wd_next, s_wd_done, s_wd_failed;
+static volatile LONG s_wd_stop;                 /* 1 the device is gone, 2 the caller wants no more */
+static ID3DBlob *s_wd_vs, *s_wd_ps;             /* the partners */
+static D3D12_INPUT_ELEMENT_DESC s_wd_il[16];
+
+static DWORD WINAPI wd_worker(LPVOID arg)
+{
+    (void)arg;
+    ps3_thread_name("driver warm");
+    for (;;) {
+        const LONG i = InterlockedIncrement(&s_wd_next) - 1;
+        if (i >= s_wd_n || s_wd_stop) break;
+        const WdJob* j = &s_wd_jobs[i];
+        ID3DBlob* b = j->p ? NULL : fpb_load(s_fpb_h, &j->e);
+        const D3D12_SHADER_BYTECODE c = { b ? b->lpVtbl->GetBufferPointer(b) : j->p, b ? b->lpVtbl->GetBufferSize(b) : j->len };
+        const D3D12_SHADER_BYTECODE v = { s_wd_vs->lpVtbl->GetBufferPointer(s_wd_vs), s_wd_vs->lpVtbl->GetBufferSize(s_wd_vs) };
+        const D3D12_SHADER_BYTECODE p = { s_wd_ps->lpVtbl->GetBufferPointer(s_wd_ps), s_wd_ps->lpVtbl->GetBufferSize(s_wd_ps) };
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+        memset(&pd, 0, sizeof pd);
+        pd.pRootSignature = s_d3d.vp_root_sig;
+        pd.VS = i < s_wd_nvs ? c : v;
+        pd.PS = i < s_wd_nvs ? p : c;
+        pd.InputLayout.pInputElementDescs = s_wd_il;   /* a program without inputs passes over it */
+        pd.InputLayout.NumElements = 16;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pd.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        pd.SampleDesc.Count = 1;
+        ID3D12PipelineState* pso = NULL;
+        const HRESULT hr = c.pShaderBytecode
+            ? s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso)
+            : E_FAIL;
+        if (pso) pso->lpVtbl->Release(pso);
+        if (b) b->lpVtbl->Release(b);
+        if (FAILED(hr)) {
+            InterlockedIncrement(&s_wd_failed);
+            if (FAILED(s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device))) InterlockedExchange(&s_wd_stop, 1);
+        }
+        InterlockedIncrement(&s_wd_done);
+    }
+    return 0;
+}
+
+int rsx_d3d12_warm_driver(int pixels, int threads, int (*progress)(uint32_t done, uint32_t total),
+                          uint32_t stats[3], char* why, size_t why_len)
+{
+    stats[0] = stats[1] = stats[2] = 0;
+    if (rsx_d3d12_precompile_open(why, why_len) != 0) return -1;
+    if (!s_d3d.vp_root_sig) vp_root_sig_make();
+    if (!s_d3d.vp_root_sig) { snprintf(why, why_len, "no root signature"); return -1; }
+    /* The partners: every output the guest's vertex programs have, from the attributes, and a pixel program that reads
+     * none of them. From the guest programs' compiler, as D3D12 wants both from one. */
+    static const char vs[] =
+        "struct I { float4 a[16]:ATTR; };\n"
+        "struct O { float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1; float4 fog:FOG; float4 t[10]:TEXCOORD; };\n"
+        "O main(I i) { O o; o.pos = i.a[0]; o.col0 = i.a[1]; o.col1 = i.a[2]; o.fog = i.a[3];\n"
+        "  [unroll] for (int k = 0; k < 10; k++) o.t[k] = i.a[k + 4]; return o; }\n";
+    static const char ps[] = "float4 main() : SV_Target { return float4(0, 0, 0, 1); }\n";
+    ID3DBlob* e = NULL;
+    if (!s_wd_vs) d3d_compile_cached(vs, sizeof vs - 1, "warm_vs", "vs_5_0", &s_wd_vs, &e);
+    if (e) { e->lpVtbl->Release(e); e = NULL; }
+    if (!s_wd_ps) d3d_compile_cached(ps, sizeof ps - 1, "warm_ps", "ps_5_0", &s_wd_ps, &e);
+    if (e) e->lpVtbl->Release(e);
+    if (!s_wd_vs || !s_wd_ps) { snprintf(why, why_len, "the partner programs did not compile"); return -1; }
+    for (UINT i = 0; i < 16; i++) {
+        s_wd_il[i].SemanticName = "ATTR"; s_wd_il[i].SemanticIndex = i;
+        s_wd_il[i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; s_wd_il[i].AlignedByteOffset = i * 16;
+        s_wd_il[i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+    }
+    /* The store's vertex programs (the precompile's, and those of play), then its pixel programs and those of the
+     * .prebuilt file whose source the store has not. */
+    AcquireSRWLockShared(&s_shc_lock);
+    AcquireSRWLockShared(&s_fpb_lock);
+    s_wd_n = 0;
+    s_wd_jobs = (WdJob*)calloc((size_t)s_shp_n + (pixels ? s_fpb_n : 0) + 1, sizeof *s_wd_jobs);
+    for (int kind = 1; s_wd_jobs && kind >= (pixels ? 0 : 1); kind--) {
+        for (u32 i = 0; i < s_shp_n; i++) {
+            if (shader_kind(s_shp_list[i]->p, s_shp_list[i]->len) != kind) continue;
+            s_wd_jobs[s_wd_n].p = s_shp_list[i]->p;
+            s_wd_jobs[s_wd_n++].len = s_shp_list[i]->len;
+        }
+        if (kind == 1) s_wd_nvs = s_wd_n;
+    }
+    for (u32 i = 0; s_wd_jobs && pixels && i < s_fpb_cap; i++)
+        if (s_fpb_map[i].srclen && !(s_shc_cap && shc_slot(s_fpb_map[i].key, s_fpb_map[i].srclen)->prog))
+            s_wd_jobs[s_wd_n++].e = s_fpb_map[i];
+    ReleaseSRWLockShared(&s_fpb_lock);
+    ReleaseSRWLockShared(&s_shc_lock);
+    if (!s_wd_jobs) { snprintf(why, why_len, "out of memory"); return -1; }
+    const int nt = threads < 1 ? 1 : threads > 32 ? 32 : threads;
+    HANDLE th[32];
+    int nh = 0;
+    s_wd_next = s_wd_done = s_wd_failed = s_wd_stop = 0;
+    for (int t = 0; t < nt; t++) {
+        HANDLE h = CreateThread(NULL, 0, wd_worker, NULL, 0, NULL);
+        if (h) th[nh++] = h;
+    }
+    if (nh) {
+        while (WaitForMultipleObjects((DWORD)nh, th, TRUE, 250) == WAIT_TIMEOUT)
+            if (progress && !progress((u32)s_wd_done, (u32)s_wd_n)) InterlockedCompareExchange(&s_wd_stop, 2, 0);
+        for (int t = 0; t < nh; t++) CloseHandle(th[t]);
+    } else {
+        wd_worker(NULL);
+    }
+    if (progress) progress((u32)s_wd_done, (u32)s_wd_n);
+    stats[0] = (u32)s_wd_nvs;
+    stats[1] = (u32)(s_wd_n - s_wd_nvs);
+    stats[2] = (u32)s_wd_failed;
+    free(s_wd_jobs);
+    s_wd_jobs = NULL;
+    if (s_wd_stop == 1) { snprintf(why, why_len, "the GPU's driver stopped answering"); return -1; }
+    return s_wd_stop ? 1 : 0;
 }
 
 static ID3DBlob* vp_vs_raw_locked(VPVSEntry* e)

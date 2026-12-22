@@ -704,19 +704,44 @@ u32 cellAudio_output_channels(void)
  * producer was late, not quiet), blocks written after they were read (seen
  * non-zero again one block later), and how many blocks past the one read
  * already held data (0-3, 3 = 3 or more). */
-#define AUDIO_GAP_MAX 4
+#define AUDIO_GAP_MAX 10   /* a ring that ran dry plays a whole turn of itself empty: 8 blocks of the smallest */
 static unsigned s_ar_gaps, s_ar_gap_blocks, s_ar_late, s_ar_lead[4];
 /* And the level of each channel: of the 8-channel ports as the title writes them (its order: L R C LFE, the
  * surrounds, the rears), and of the output as it goes to the device (its layout's order), sums of squares. */
 static double s_ar_port_sq[8], s_ar_out_sq[8];
 static unsigned long long s_ar_port_n, s_ar_out_n;
 
+/* What a block read is cleared to with AUDIO_HOLD: -0.0, big-endian as the port has it. It mixes as zero, and tells a
+ * block the title has not written yet from one it wrote silence to. */
+#define AUDIO_UNWRITTEN 0x00000080u
+
 static int audio_block_has_data(const float* b, u32 nch)
 {
     const u32* w = (const u32*)b;
     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++)
-        if (w[i]) return 1;
+        if (w[i] && w[i] != AUDIO_UNWRITTEN) return 1;
     return 0;
+}
+
+static int audio_block_written(const float* b, u32 nch)
+{
+    const u32* w = (const u32*)b;
+    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++)
+        if (w[i] != AUDIO_UNWRITTEN) return 1;
+    return 0;
+}
+
+/* AUDIO_HOLD=<blocks>: a block the title has not written when it is due holds the ring where it is, that many blocks
+ * at most, instead of being passed over (0, the default: passed over, as the hardware does).
+ * A ring read dry is worse than late. The title then finds the read index at its own write position, takes the ring for
+ * full, and writes nothing until the index has gone on: with 8 blocks each lateness, of a millisecond or of thirty, was
+ * 43 ms of silence (Ascension-R #95). So the read index is not published past the last block written: the title sees
+ * room and writes, and the silence lasts as long as it is late (audio_ring_watch). */
+static int audio_hold_max(void)
+{
+    static int n = -1;
+    if (n < 0) { const char* e = getenv("AUDIO_HOLD"); n = e ? atoi(e) : 0; if (n < 0) n = 0; }
+    return n;
 }
 
 static void audio_ring_note(int p, const AudioPortSlot* port, const float* src, u32 nch, u32 nblock)
@@ -755,11 +780,31 @@ static unsigned long long s_gap_tot, s_gap_tot_blocks, s_gap_tot_kind[4];
 /* Whether the block last read from each port had sound: the next one, all zero, is late (audio_late_block). */
 static u8 s_gap_had_data[CELL_AUDIO_PORT_MAX];
 
+/* AUDIO_HOLD: the ports whose title keeps writing (one it has stopped writing to holds nothing), the blocks held in a
+ * row now, what the audio's SPU work did at the first of them, and the last block that went out. */
+static u8 s_hold_live[CELL_AUDIO_PORT_MAX];
+static int s_held;
+static u8 s_held_kind;
+static u32 s_held_run_us;
+static float s_hold_last[CELL_AUDIO_BLOCK_SAMPLES * 8];
+
 static int audio_spu_wid(void)
 {
     static int w = -2;
     if (w == -2) { const char* e = getenv("AUDIO_SPU_WID"); w = e && *e ? atoi(e) : -1; }
     return w;
+}
+
+static u8 audio_gap_kind(u32* run_us)
+{
+    extern int spurs_wid_now(u32 wid, u32* running_us, int* asked);
+    const int wid = audio_spu_wid();
+    u32 running = 0;
+    int asked = 0;
+    *run_us = 0;
+    if (wid < 0 || !spurs_wid_now((u32)wid, &running, &asked)) return 3;
+    *run_us = running;
+    return running ? 0 : asked ? 1 : 2;
 }
 
 static void audio_gap_note(int p, const float* src, u32 nch)
@@ -769,16 +814,7 @@ static void audio_gap_note(int p, const float* src, u32 nch)
     s_gap_had_data[p] = 0;
     if (!audio_block_has_data(src, nch)) {
         if (sound[p] && zrun[p] == 0) {   /* the first silent block: what the audio's SPU work is doing now */
-            extern int spurs_wid_now(u32 wid, u32* running_us, int* asked);
-            const int wid = audio_spu_wid();
-            u32 running = 0;
-            int asked = 0;
-            kind[p] = 3;
-            run_us[p] = 0;
-            if (wid >= 0 && spurs_wid_now((u32)wid, &running, &asked)) {
-                kind[p] = running ? 0 : asked ? 1 : 2;
-                run_us[p] = running;
-            }
+            kind[p] = audio_gap_kind(&run_us[p]);
         }
         zrun[p]++;
         return;
@@ -841,7 +877,9 @@ static void audio_mix_one_block(void)
         u32 block_idx = (u32)(port->read_index % nblock);
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
-        audio_gap_note(p, src, nch);
+        const int hold = audio_hold_max() > 0;
+        if (hold) s_hold_live[p] = (u8)audio_block_written(src, nch);
+        else audio_gap_note(p, src, nch);
         if (audio_rate_on()) audio_ring_note(p, port, src, nch, nblock);
 
         /* AUDIO_PEAK diag: which blocks of this port's WHOLE ring hold data,
@@ -869,13 +907,17 @@ static void audio_mix_one_block(void)
         /* Firmware clears a ring-buffer block after consuming it. Besides
          * preventing stale PCM from replaying when a producer stalls, the
          * cleared block is an observable consumption signal for producers. */
-        memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
+        if (hold) for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * nch; i++) ((u32*)src)[i] = AUDIO_UNWRITTEN;
+        else memset(src, 0, CELL_AUDIO_BLOCK_SAMPLES * nch * sizeof(float));
 
         /* Keep the monotonic counter for tags/timestamps, but publish the
          * ring slot to the guest. SurMixer multiplies this value by the block
          * size directly; an unbounded counter walks beyond the audio buffer. */
         port->read_index++;
-        if (port->read_idx_addr)
+        /* AUDIO_HOLD: not to a block the title has still to write (audio_ring_watch does, once it has) */
+        if (port->read_idx_addr &&
+            !(hold && s_hold_live[p] && !audio_block_written(port->buffer + (u32)(port->read_index % nblock) *
+                                                             CELL_AUDIO_BLOCK_SAMPLES * nch, nch)))
             vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
     }
 
@@ -985,21 +1027,43 @@ static int audio_pace_extra_max(void)
     return n;
 }
 
-/* A port whose last block had sound has the block due all zero. */
+/* A port whose last block had sound has the block due all zero; with AUDIO_HOLD, one whose last block was written has
+ * the block due not written. */
 static int audio_late_block(void)
 {
     int late = 0;
     mutex_lock(&s_audio_mutex);
     for (int p = 0; p < CELL_AUDIO_PORT_MAX && !late; p++) {
         const AudioPortSlot* port = &s_ports[p];
-        if (!port->in_use || !port->running || !port->buffer || !s_gap_had_data[p]) continue;
+        const int hold = audio_hold_max() > 0;
+        if (!port->in_use || !port->running || !port->buffer || !(hold ? s_hold_live[p] : s_gap_had_data[p])) continue;
         const u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
         if (!nblock) continue;
-        late = !audio_block_has_data(port->buffer + (u32)(port->read_index % nblock) * CELL_AUDIO_BLOCK_SAMPLES * nch,
-                                     nch);
+        const float* b = port->buffer + (u32)(port->read_index % nblock) * CELL_AUDIO_BLOCK_SAMPLES * nch;
+        late = hold ? !audio_block_written(b, nch) : !audio_block_has_data(b, nch);
     }
     mutex_unlock(&s_audio_mutex);
     return late;
+}
+
+/* AUDIO_HOLD: the read index of each port the title keeps writing goes to the first block written, and is published
+ * there. That is the block due, or a later one: a title that found its ring dry may start again a few blocks ahead of
+ * the read index and never write the ones before. */
+static void audio_ring_watch(void)
+{
+    mutex_lock(&s_audio_mutex);
+    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
+        AudioPortSlot* port = &s_ports[p];
+        if (!port->in_use || !port->running || !port->buffer || !s_hold_live[p]) continue;
+        const u32 nch = (u32)port->param.nChannel, nblock = (u32)port->param.nBlock;
+        u32 k = 0;
+        while (k < nblock && !audio_block_written(port->buffer + (u32)((port->read_index + k) % nblock) *
+                                                  CELL_AUDIO_BLOCK_SAMPLES * nch, nch)) k++;
+        if (k >= nblock) continue;
+        port->read_index += k;
+        if (port->read_idx_addr) vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
+    }
+    mutex_unlock(&s_audio_mutex);
 }
 
 /* The late blocks waited for: in the last 5 s, and since the start. */
@@ -1018,6 +1082,7 @@ static int audio_late_wait(UINT32 queued_frames, long long freq)
     const long long end = t0.QuadPart + (long long)(room_ms * (double)freq / 1000.0);
     int came = 0;
     for (;;) {
+        if (audio_hold_max() > 0) audio_ring_watch();
         if (!audio_late_block()) { came = 1; break; }
         QueryPerformanceCounter(&t);
         if (t.QuadPart >= end) break;
@@ -1030,6 +1095,45 @@ static int audio_late_wait(UINT32 queued_frames, long long freq)
     s_late_came += came;
     if (ms > s_late_max_ms) s_late_max_ms = ms;
     return came && ms > room_ms / 2;
+}
+
+/* The block due is late and the wait has not brought it: 1 with s_mix_buffer made without the title's ring, which
+ * stays where it is; 0 for the ring's next block. The first block held is the last one backwards, fading out, so that
+ * the sound does not stop at a step; the others are silent. */
+static int audio_hold_block(void)
+{
+    if (audio_hold_max() <= 0 || s_held >= audio_hold_max() || !audio_late_block()) return 0;
+    const u32 ch = s_out_ch;
+    if (!s_held++) {
+        s_held_kind = audio_gap_kind(&s_held_run_us);
+        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES; i++)
+            for (u32 c = 0; c < ch; c++)
+                s_mix_buffer[i * ch + c] = s_hold_last[(CELL_AUDIO_BLOCK_SAMPLES - 1 - i) * ch + c] *
+                                           (float)(CELL_AUDIO_BLOCK_SAMPLES - 1 - i) / CELL_AUDIO_BLOCK_SAMPLES;
+    } else memset(s_mix_buffer, 0, sizeof s_mix_buffer);
+    return 1;
+}
+
+/* After a block of the ring: the end of what was held, a gap in the count unless the title had stopped writing, and
+ * the sound's return over the first quarter of the block. */
+static void audio_hold_end(void)
+{
+    if (audio_hold_max() <= 0) return;
+    const u32 ch = s_out_ch;
+    if (s_held) {
+        int live = 0;
+        for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) live |= s_hold_live[p];
+        if (live) {
+            s_gap_n++;
+            s_gap_blocks += (unsigned)s_held;
+            s_gap_kind[s_held_kind]++;
+            if (s_held_run_us > s_gap_run_max_us) s_gap_run_max_us = s_held_run_us;
+        }
+        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES / 4; i++)
+            for (u32 c = 0; c < ch; c++) s_mix_buffer[i * ch + c] *= (float)i / (CELL_AUDIO_BLOCK_SAMPLES / 4);
+        s_held = 0;
+    }
+    memcpy(s_hold_last, s_mix_buffer, sizeof(float) * CELL_AUDIO_BLOCK_SAMPLES * ch);
 }
 
 static unsigned __stdcall audio_mix_thread_func(void* arg)
@@ -1154,7 +1258,11 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             int grow = 0;
             if (pace_ms && room >= 0 && audio_late_on() && audio_late_block()) grow = audio_late_wait(queued_now, qf.QuadPart);
             const unsigned gaps = s_gap_n;
-            audio_mix_one_block();
+            if (audio_hold_max() > 0) audio_ring_watch();
+            if (!audio_hold_block()) {
+                audio_mix_one_block();
+                audio_hold_end();
+            }
             if (pace_ms && room >= 0 && audio_late_on()) {
                 const ULONGLONG now = GetTickCount64();
                 if (grow || s_gap_n != gaps) {

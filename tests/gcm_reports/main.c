@@ -13,7 +13,10 @@
  *     type 1, reads 0xFFFF "visible"; other types 0), u32 0;
  *   - timestamps rise strictly from one report to the next;
  *   - an offset with no IO mapping is skipped, and switching back to
- *     0xFEED0000 restores the local path.
+ *     0xFEED0000 restores the local path;
+ *   - cellGcm_zpass_expect: of two copies of a mesh the one whose counts are 0
+ *     is left out, also when its reader comes before the GET_REPORT, and a
+ *     count of the address's last report is not taken for the reader's.
  *
  * Exit code 0 when every check passes.
  */
@@ -26,6 +29,9 @@
 extern void cellGcm_rsx_process_fifo(void);
 extern void vm_write32(uint64_t addr, uint32_t v);
 extern uint32_t vm_read32(uint64_t addr);
+extern int cellGcm_zpass_expect(uint32_t report_ea, uint32_t key, uint32_t shape);
+extern void cellGcm_zpass_result(uint32_t value_ea, uint32_t count, uint32_t seq);
+extern void (*cellGcm_zpass_observer)(int op, uint32_t a, uint32_t b);
 extern uint32_t ppu_vm_size;
 extern uint32_t ppu_hle_inject_base;
 
@@ -74,6 +80,74 @@ static int g_fail;
 #define MAIN_OFF3  0x4D2B0u         /* type 2: value 0 */
 #define BAD_OFF    0xF00000u        /* IO page 15: not mapped (IO_SIZE is 2 MB) */
 #define LOCAL_OFF2 0x0800u
+
+/* Two copies of a mesh, SEEN and COPY, a report each. */
+#define ZP_SEEN    0x52000u
+#define ZP_COPY    0x52010u
+#define KEY_SEEN   0x1000u
+#define KEY_COPY   0x2000u
+#define SHAPE      0x77u
+
+static uint32_t g_ctrl, g_cdata, g_seq_seen, g_seq_copy;
+static void on_zpass(int op, uint32_t a, uint32_t b)
+{
+    if (op != 1) return;
+    if (a == IO_ADDR + ZP_SEEN + 8) g_seq_seen = b;
+    if (a == IO_ADDR + ZP_COPY + 8) g_seq_copy = b;
+}
+static void drain(void)
+{
+    gw32(g_cdata + 0x8, IO_ADDR + g_head);
+    vm_write32(g_ctrl + 0, g_head);
+    cellGcm_rsx_process_fifo();
+}
+static void ask(void)
+{
+    emit(0x01A8, 0xFEED0001u);
+    emit(0x1800, (1u << 24) | ZP_SEEN);
+    emit(0x1800, (1u << 24) | ZP_COPY);
+    drain();
+}
+/* The title's marks for a report not yet asked for. */
+static void mark(uint32_t off) { gw32(IO_ADDR + off + 8, 0xFFFFFFFFu); gw32(IO_ADDR + off + 12, 0xFFFFFFFFu); }
+
+static void test_expect(void)
+{
+    const uint32_t seen = IO_ADDR + ZP_SEEN, copy = IO_ADDR + ZP_COPY;
+    cellGcm_zpass_observer = on_zpass;
+    ask();                                               /* some other object's reports */
+    const uint32_t old = g_seq_copy;
+    CHECK(old != 0, "zpass: the observer has the report's number");
+
+    int hidden = 0;
+    for (int i = 0; i < 4; i++) {                        /* the readers first, then GET_REPORT, then the counts */
+        mark(ZP_SEEN); mark(ZP_COPY);
+        hidden += cellGcm_zpass_expect(seen, KEY_SEEN, SHAPE);
+        const int h = cellGcm_zpass_expect(copy, KEY_COPY, SHAPE);
+        if (i < 2) hidden += h;
+        if (i == 0) {                                    /* the other object's count comes late */
+            cellGcm_zpass_result(copy + 8, 5000u, old);
+        }
+        if (i == 3) {
+            CHECK(h == 1, "zpass: an early reader's copy is left out");
+            CHECK(gr32(copy + 8) == 0u && gr32(copy + 12) == 0u,
+                  "zpass: its report reads 0 in both words (0x%X, 0x%X)", gr32(copy + 8), gr32(copy + 12));
+            CHECK(gr32(seen + 8) == 0xFFFFFFFFu, "zpass: the seen copy's report is left alone");
+        }
+        ask();
+        cellGcm_zpass_result(seen + 8, 100u, g_seq_seen);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+    }
+    CHECK(hidden == 0, "zpass: nothing is left out before the counts say so");
+
+    ask();                                               /* the usual order: GET_REPORT, then the readers */
+    CHECK(cellGcm_zpass_expect(copy, KEY_COPY, SHAPE) == 1 && gr32(copy + 8) == 0u,
+          "zpass: the copy is left out after GET_REPORT too");
+    CHECK(cellGcm_zpass_expect(seen, KEY_SEEN, SHAPE) == 0 && gr32(seen + 8) == 0xFFFFu,
+          "zpass: the seen copy stays visible");
+    CHECK(cellGcm_zpass_expect(copy, KEY_COPY, SHAPE + 1u) == 0, "zpass: another shape at the address starts anew");
+    cellGcm_zpass_observer = NULL;
+}
 
 int main(void)
 {
@@ -137,6 +211,10 @@ int main(void)
     CHECK(r && r->value == 0xFFFFu && r->timestamp > t4 && gr32(IO_ADDR + LOCAL_OFF2) == SENTINEL,
           "back on 0xFEED0000: host slot 0x%X written after the main reports, guest untouched",
           LOCAL_OFF2 / 16u);
+
+    g_ctrl = ctrl;
+    g_cdata = cdata;
+    test_expect();
 
     printf("[gcm_reports] %s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     free(vm_base);

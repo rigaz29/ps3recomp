@@ -415,6 +415,26 @@ int main(void)
         assert(C1("socketclose", u) == 0);
     }
 
+    /* A datagram to a port nobody has open: the next receive has nothing, and does not fail (Winsock would say
+     * ECONNRESET). */
+    {
+        int32_t gone = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+        int32_t u = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+        put_sockaddr(ADDR_A, LOOP, 0);
+        assert(C3("bind", gone, ADDR_A, 16) == 0);
+        vm_write32(LEN, 16);
+        assert(C3("getsockname", gone, ADDR_A, LEN) == 0);
+        assert(C1("socketclose", gone) == 0);
+        for (int i = 0; i < 3; i++) assert(call("sendto", u, BUF, 5, 0, ADDR_A, 16) == 5);
+#ifdef _WIN32
+        Sleep(200);
+#else
+        usleep(200 * 1000);
+#endif
+        assert((uint32_t)call("recvfrom", u, BUF, 64, SYS_NET_MSG_DONTWAIT, 0, 0) == 0x80010223u);
+        assert(C1("socketclose", u) == 0);
+    }
+
     /* A bad fd is EBADF (9), and closing works. */
     assert((uint32_t)C1("socketclose", 99) == 0x80010209u && errno_cell() == SYS_NET_EBADF);
     assert(C1("socketclose", a) == 0 && C1("socketclose", b) == 0);

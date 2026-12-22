@@ -16,7 +16,8 @@
  *
  *   cc -std=gnu17 -I include -o test_np_signaling libs/network/tests/test_np_signaling.c \
  *      libs/network/np_signal_client.c [-lws2_32]
- *   test_np_signaling a|b|offline|addresses
+ *   test_np_signaling a|b|offline|addresses|again <ms>
+ * (again: two matches in a row, a context for each as a title makes them; ms is this player's wait between the two)
  * with PS3_NP_SIGNALING_SERVER, PS3_NP_ONLINE_ID, PS3_NET_P2P_PORT, PEER_NAME and PEER_PORT set.
  */
 #include "../sceNpSignaling.c"
@@ -265,6 +266,27 @@ static int addresses(void)
     return fails ? 1 : 0;
 }
 
+/* A title that ends its context after a match and makes another for the next: whoever activates first does so while
+ * the other has none, and the other must still hear of it (EXT_MUTUAL_ACTIVATED). */
+static int again(int between_ms)
+{
+    for (int n = 1; n <= 2; n++) {
+        s_nev = 0;
+        sceNpSignalingCreateCtx(SELF_NPID, MAIN_OPD, 0xA1, CTX_OUT);
+        u32 ctx = vm_read32(CTX_OUT);
+        sceNpSignalingAddExtendedHandler(ctx, EXT_OPD, 0xE1);
+        sceNpSignalingActivateConnection(ctx, PEER_NPID, CONN_OUT);
+        const int ok = pump_until(connected, vm_read32(CONN_OUT), 8000);
+        CHECK(ok, n == 1 ? "first match: ESTABLISHED and EXT_MUTUAL_ACTIVATED" :
+                           "second match, a new context: ESTABLISHED and EXT_MUTUAL_ACTIVATED");
+        for (int t = 0; t < 1500; t += 20) step();           /* the other gets there too */
+        CHECK(sceNpSignalingDestroyCtx(ctx) == CELL_OK, "DestroyCtx");
+        for (int t = 0; n == 1 && t < between_ms; t += 20) step();
+    }
+    printf("%s\n", fails ? "FAILED" : "all passed");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -290,6 +312,7 @@ int main(int argc, char** argv)
     put_npid(PEER_NPID, peer);
 
     if (strcmp(role, "addresses") == 0) return addresses();
+    if (strcmp(role, "again") == 0) return again(argc > 2 ? atoi(argv[2]) : 0);
 
     CHECK(sceNpSignalingCreateCtx(SELF_NPID, MAIN_OPD, 0xA1, CTX_OUT) == CELL_OK, "CreateCtx");
     u32 ctx = vm_read32(CTX_OUT);

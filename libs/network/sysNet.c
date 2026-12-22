@@ -25,6 +25,13 @@
     #define HOST_SOCKET_ERROR   SOCKET_ERROR
     #define host_closesocket    closesocket
     #define host_poll           WSAPoll
+    /* mswsock.h and mstcpip.h have these, not every SDK both */
+    #ifndef SIO_UDP_CONNRESET
+        #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+    #endif
+    #ifndef SIO_UDP_NETRESET
+        #define SIO_UDP_NETRESET  _WSAIOW(IOC_VENDOR, 15)
+    #endif
 #else
     #include <sys/types.h>
     #include <sys/socket.h>
@@ -302,6 +309,20 @@ int32_t sys_net_bnet_socket(int32_t domain, int32_t type, int32_t protocol)
 
     host_socket_t fd = socket(AF_INET, host_type, (type >= SYS_NET_SOCK_DGRAM_P2P) ? 0 : protocol);
     if (fd == HOST_INVALID_SOCKET) return host_fail();
+
+#ifdef _WIN32
+    /* Winsock fails the next receive on a UDP socket when a datagram it sent
+     * found no one at its port (WSAECONNRESET) or ran out of hops
+     * (WSAENETRESET). A BSD socket that is not connected never hears of it, and
+     * a title can take it for the end of the socket: God of War: Ascension drops
+     * the whole match when one player's P2P port is not open (yet, or any more). */
+    if (host_type == SOCK_DGRAM) {
+        BOOL off = FALSE;
+        DWORD got = 0;
+        WSAIoctl(fd, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
+        WSAIoctl(fd, SIO_UDP_NETRESET, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
+    }
+#endif
 
     int slot = alloc_slot(fd);
     if (slot < 0) {

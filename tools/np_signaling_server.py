@@ -183,6 +183,10 @@ class Player:
                 srv.log("%s activates %s (%s:%d)" % (self.name, other.name, a, port))
                 self.activated.add(other)
                 other.send(ACTIVATED, oid(self.name) + self.endpoint_for(other))
+            if kind == ACTIVATE and self in other.activated:
+                # Said when the other activated, but a title that ends its context after a match and makes another for
+                # the next may have had none then, or have closed that connection since. The runtime takes it once.
+                self.send(ACTIVATED, oid(other.name) + other.endpoint_for(self))
             return True
         return True
 

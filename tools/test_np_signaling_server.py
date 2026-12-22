@@ -156,6 +156,24 @@ class Signaling(unittest.TestCase):
         with self.assertRaises((socket.timeout, TimeoutError)):
             b.recv(timeout=0.3)
 
+    def test_the_second_to_activate_hears_that_the_first_has(self):
+        a, b = self.client("PlayerA", 3658), self.client("PlayerB", 3659)
+        a.send(srvmod.ACTIVATE, srvmod.oid("PlayerB"))
+        a.recv()
+        self.assertEqual(b.recv()[0], srvmod.ACTIVATED)           # B's game has no context yet: lost on it
+        b.send(srvmod.ACTIVATE, srvmod.oid("PlayerA"))
+        self.assertEqual(b.recv()[0], srvmod.PEER)
+        kind, p = b.recv()
+        self.assertEqual((kind, endpoint(p)), (srvmod.ACTIVATED, ("PlayerA", "127.0.0.1", 3658)))
+        # A has deactivated: B activating again hears nothing of it
+        a.recv()
+        a.send(srvmod.DEACTIVATE, srvmod.oid("PlayerB"))
+        self.assertEqual(b.recv()[0], srvmod.DEACTIVATED)
+        b.send(srvmod.ACTIVATE, srvmod.oid("PlayerA"))
+        self.assertEqual(b.recv()[0], srvmod.PEER)
+        with self.assertRaises((socket.timeout, TimeoutError)):
+            b.recv(timeout=0.3)
+
     def test_a_peer_not_there_yet(self):
         a = self.client("PlayerA", 3658)
         a.send(srvmod.ACTIVATE, srvmod.oid("PlayerB"))
@@ -196,8 +214,11 @@ class Signaling(unittest.TestCase):
                     c.send(srvmod.ACTIVATE, srvmod.oid(m))
         for n, c in cs.items():
             heard = {}
-            for _ in range(2 * (len(names) - 1)):     # a PEER for each activation sent, an ACTIVATED for each received
-                kind, p = c.recv()
+            while True:     # a PEER for each activation sent, an ACTIVATED for each received (some said twice)
+                try:
+                    kind, p = c.recv(timeout=0.5)
+                except (socket.timeout, TimeoutError):
+                    break
                 heard.setdefault(kind, set()).add(peer(p)[0] if kind == srvmod.PEER else endpoint(p)[0])
             others = set(names) - {n}
             self.assertEqual(heard, {srvmod.PEER: others, srvmod.ACTIVATED: others})

@@ -212,13 +212,12 @@ static int needs_quotes(const char* v)
     return strpbrk(v, ";#\"") != NULL;
 }
 
-int ps3_settings_set(const char* section, const char* key, const char* value)
+static int set_line(const char* section, const char* key, const char* value)
 {
     char line[2048];
     const char* q = needs_quotes(value) ? "\"" : "";
     int last;
     const int at = find_line(section, key, &last, NULL, NULL);
-    forget_resolved();
     if (at >= 0) {
         /* Keep the key as the file spells it, and a comment after the value. */
         const char *sb = NULL, *se = NULL, *kb = NULL, *ke = NULL, *vb = NULL, *ve = NULL;
@@ -241,6 +240,12 @@ int ps3_settings_set(const char* section, const char* key, const char* value)
     snprintf(head, sizeof head, "[%s]", section);
     if (push_line(s_nlines, dup_s(head))) return -1;
     return push_line(s_nlines, dup_s(line));
+}
+
+int ps3_settings_set(const char* section, const char* key, const char* value)
+{
+    forget_resolved();
+    return set_line(section, key, value);
 }
 
 int ps3_settings_save(const char* path)
@@ -295,6 +300,31 @@ static resolved_t* resolve(const char* section, const char* key, const char* env
     if (r->from) printf("[settings] %s.%s = %s (%s)\n", section, key, r->value ? r->value : "", r->from);
     else         printf("[settings] %s.%s = %s (default)\n", section, key, def ? def : "");
     return r;
+}
+
+int ps3_settings_change(const char* section, const char* key, const char* value)
+{
+    lk();
+    int rc = set_line(section, key, value);
+    resolved_t* r = resolve(section, key, NULL, NULL);
+    char* v = r ? dup_s(value) : NULL;
+    if (v) {
+        r->value = v;   /* the old string is not freed: a reader may hold it */
+        r->from = "changed";
+        r->warned = 0;
+    } else {
+        rc = -1;
+    }
+    ulk();
+    return rc;
+}
+
+int ps3_settings_keep(void)
+{
+    lk();
+    const int rc = ps3_settings_save(NULL);
+    ulk();
+    return rc;
 }
 
 const char* ps3_settings_str(const char* section, const char* key, const char* env, const char* def)

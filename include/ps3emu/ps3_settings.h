@@ -19,7 +19,8 @@
  * Diagnostics stay environment variables; this is for player-facing choices.
  *
  * Loading, overriding, setting and saving are for the start-up thread before
- * guest threads exist. Reading is fine from any thread after that.
+ * guest threads exist. Reading is fine from any thread after that, and so are
+ * ps3_settings_change and ps3_settings_keep, for a menu over the running game.
  */
 #ifndef PS3EMU_PS3_SETTINGS_H
 #define PS3EMU_PS3_SETTINGS_H
@@ -49,6 +50,15 @@ void ps3_settings_default(const char* section, const char* key, const char* valu
  * place, or added at the end of its section; the section is added when the
  * file has none. 0 = done, -1 = out of memory. */
 int ps3_settings_set(const char* section, const char* key, const char* value);
+
+/* The same while the title runs, from any thread: reads from now on give the
+ * new value, over an environment variable and a command-line one too, and a
+ * string a read gave before stays valid. What was read once and kept has to
+ * be told. 0 = done, -1 = out of memory. */
+int ps3_settings_change(const char* section, const char* key, const char* value);
+
+/* ps3_settings_save to the file loaded, while the title runs. */
+int ps3_settings_keep(void);
 
 /* Write the file back: every line as it was read, comments and keys this
  * build does not know included, with ps3_settings_set's changes. 0 = written. */

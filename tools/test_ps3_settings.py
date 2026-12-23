@@ -13,7 +13,9 @@ checks that:
 - a changed value is written in place with its comment, a new key lands at
   the end of its section, a new section at the end, and every other line
   (comments, keys this build does not know) is written back as it was;
-- a missing file loads as "no file" and keeps its path for the first save.
+- a missing file loads as "no file" and keeps its path for the first save;
+- a change while the title runs wins over all of these and leaves strings handed
+  out before valid.
 """
 import os
 import shutil
@@ -114,6 +116,16 @@ int main(int argc, char** argv)
     CHECK(ps3_settings_set("display", "vsync", "off") == 0);
     CHECK(ps3_settings_save(NULL) == 0);
 
+    /* a change while the title runs: over the command line, the old string still valid, and kept in the file */
+    const char* before = ps3_settings_str("display", "mode", NULL, "x");
+    CHECK(!strcmp(before, "windowed"));
+    CHECK(ps3_settings_change("display", "mode", "borderless") == 0);
+    CHECK(!strcmp(before, "windowed"));
+    CHECK(!strcmp(ps3_settings_str("display", "mode", NULL, "x"), "borderless"));
+    CHECK(ps3_settings_change("display", "vsync", "on") == 0);
+    CHECK(ps3_settings_bool("display", "vsync", NULL, 0) == 1);
+    CHECK(ps3_settings_keep() == 0);
+
     printf("bad=%d\n", bad);
     return bad;
 }
@@ -140,7 +152,8 @@ language = fr
 '''
 
 EXPECTED_NEW = '''[display]
-vsync = off
+vsync = on
+mode = borderless
 '''
 
 with tempfile.TemporaryDirectory() as tmp:

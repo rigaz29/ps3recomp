@@ -222,6 +222,9 @@ const char* ps3_pad_key_name(int vk);
 enum { PS3_PAD_KIND_NONE, PS3_PAD_KIND_XBOX, PS3_PAD_KIND_PLAYSTATION, PS3_PAD_KIND_NINTENDO, PS3_PAD_KIND_KEYBOARD };
 int ps3_pad_kind(void);
 
+/* input.deadzone and input.vibration are read again: they have changed (ps3_settings_change). Any thread. */
+void ps3_pad_settings_changed(void);
+
 /* A port that keeps the pad for itself at times: called with every report of port 0 the title is about to get (button[],
  * as in CellPadData), on the title's thread. Not 0: the title gets a pad at rest instead. NULL: no filter. */
 typedef int (*ps3_pad_filter_fn)(const u16* button);

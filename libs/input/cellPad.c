@@ -628,15 +628,19 @@ static void pad_kb_beside(PadHostState* hs, const PadHostState* kb)
 #define PAD_EMPTY_RECHECK_MS 1000
 
 /* input.deadzone: the share of a stick's travel read as centred, 0 to 0.9;
- * XInput's recommended 7849 of 32767 (0.24) by default. Read once. */
+ * XInput's recommended 7849 of 32767 (0.24) by default. Read once, and after
+ * ps3_pad_settings_changed. */
+static volatile int s_pad_dz = -1, s_pad_vib = -1;
+void ps3_pad_settings_changed(void) { s_pad_dz = s_pad_vib = -1; }
+
 static short pad_deadzone(void)
 {
-    static int dz = -1;
+    int dz = s_pad_dz;
     if (dz < 0) {
         double f = ps3_settings_num("input", "deadzone", NULL, PAD_STICK_DEADZONE / 32767.0);
         if (f < 0.0) f = 0.0;
         if (f > 0.9) f = 0.9;
-        dz = (int)(f * 32767.0 + 0.5);
+        s_pad_dz = dz = (int)(f * 32767.0 + 0.5);
     }
     return (short)dz;
 }
@@ -748,11 +752,11 @@ static void pad_poll_xinput(void)
     }
 }
 
-/* input.vibration off: the motors stay still. Read once. */
+/* input.vibration off: the motors stay still. Read as the dead zone is. */
 static int pad_vibration_on(void)
 {
-    static int on = -1;
-    if (on < 0) on = ps3_settings_bool("input", "vibration", NULL, 1);
+    int on = s_pad_vib;
+    if (on < 0) s_pad_vib = on = ps3_settings_bool("input", "vibration", NULL, 1);
     return on;
 }
 

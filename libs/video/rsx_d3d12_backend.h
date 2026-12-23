@@ -65,6 +65,25 @@ void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
 /* A message at the top left for two seconds, as F11 and F12 give; any thread. msg stays the caller's (a literal). */
 void rsx_d3d12_backend_toast(const char* msg);
 
+/* A port's own panel over the picture, at the left edge and centred up and down, a pixel to a pixel: rgba, w x h
+ * premultiplied (copied, at most 1600 x 1200), until the next call; NULL takes it away. Any thread. */
+void rsx_d3d12_backend_panel(const void* rgba, u32 w, u32 h);
+
+/* The height of the picture's window, 0 before there is one: what a panel's size goes by. */
+u32 rsx_d3d12_backend_view_height(void);
+
+/* fn(vk) for each key pressed in the window, before the backend's own keys (F11, F12, Esc...): not 0, it is taken. On
+ * the window's thread. */
+void rsx_d3d12_backend_key_hook(int (*fn)(int vk));
+
+/* These settings are read again and take effect with the next frames: display.show_fps, shader_hint and vsync;
+ * graphics.deband, cas, vibrance, contrast, sharpening, scaling (between bilinear, sharp and fsr1), antialiasing and
+ * anisotropy. Any thread. Where they cannot (rsx_d3d12_backend_live), they wait for the next start. */
+void rsx_d3d12_backend_settings_changed(void);
+
+/* 1 if this setting can take effect while the title runs, in this session. */
+int rsx_d3d12_backend_live(const char* section, const char* key);
+
 /* A trophy's notice at the top centre of the picture for six seconds, after any before it: caption over the
  * trophy's name (both UTF-8), in the colour of grade (1 platinum, 2 gold, 3 silver, 4 bronze), beside its
  * picture icon, w x h straight-alpha RGBA (copied; NULL for none). Any thread; up to eight wait their turn. */

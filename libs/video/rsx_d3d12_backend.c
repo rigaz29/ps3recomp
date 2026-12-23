@@ -3744,6 +3744,9 @@ static void d3d12_quit_asked(void)
     else s_d3d.window_closed = 1;
 }
 
+static int (*s_key_hook)(int vk);
+void rsx_d3d12_backend_key_hook(int (*fn)(int vk)) { s_key_hook = fn; }
+
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -3779,6 +3782,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;   /* Alt+F4 and the rest: the default */
     case WM_KEYDOWN:
         if (ps3_sysdlg_key((int)wp)) return 0;   /* a system question up takes Enter, Esc and the arrows */
+        if (s_key_hook && s_key_hook((int)wp)) return 0;
         if (wp == VK_F11) {
             if (!(lp & (1 << 30))) {
                 d3d12_set_borderless(hwnd, !s_borderless);
@@ -3892,12 +3896,12 @@ static HWND create_window(u32 width, u32 height, const char* title)
  * -----------------------------------------------------------------------*/
 
 /* display.vsync off (D3D12_VSYNC=0): present without waiting for the vblank,
- * for measuring a title past the display's rate. Read once. */
+ * for measuring a title past the display's rate. Read once, and by live_apply. */
+static int s_vsync_off = -1;
 static int d3d12_vsync_off(void)
 {
-    static int off = -1;
-    if (off < 0) off = !ps3_settings_bool("display", "vsync", "D3D12_VSYNC", 1);
-    return off;
+    if (s_vsync_off < 0) s_vsync_off = !ps3_settings_bool("display", "vsync", "D3D12_VSYNC", 1);
+    return s_vsync_off;
 }
 
 static int pp_init(void);
@@ -4425,8 +4429,11 @@ static int init_d3d12(u32 width, u32 height)
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     /* D3D12_VSYNC=0 presents with a sync interval of 0, but a windowed
      * flip-model swap chain still waits for the compositor, which runs at the
-     * display's rate, unless it allows tearing. So allow it where DXGI can. */
-    if (d3d12_vsync_off()) {
+     * display's rate, unless it allows tearing. So allow it where DXGI can:
+     * with VSync on too, which may be turned off as the title runs, but not
+     * for frame generation, whose swap chain is another. */
+    if (d3d12_vsync_off() ||
+        ps3_settings_ieq(ps3_settings_str("graphics", "frame_generation", "D3D12_FRAME_GENERATION", "off"), "off")) {
         IDXGIFactory5* factory5 = NULL;
         BOOL tear = FALSE;
         if (SUCCEEDED(factory->lpVtbl->QueryInterface(
@@ -4438,7 +4445,7 @@ static int init_d3d12(u32 width, u32 height)
         }
         s_d3d.tearing = tear ? 1 : 0;
         if (tear) sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        printf("[D3D12] D3D12_VSYNC=0: tearing %s\n", tear ? "allowed" : "not supported");
+        if (d3d12_vsync_off()) printf("[D3D12] D3D12_VSYNC=0: tearing %s\n", tear ? "allowed" : "not supported");
     }
 
     IDXGISwapChain1* swap_chain1 = NULL;
@@ -5167,6 +5174,20 @@ static int fence_reuse(void)
     if (v < 0) v = getenv("D3D12_FENCE_REUSE") ? 1 : 0;
     return v;
 }
+/* Up to two seconds for the fence to reach v, once fence_event is set for it: 1 when it has. A wait that ran out
+ * leaves its event to come, and it would end the next wait early: that one's resources were let go, or read, with
+ * the GPU still at them, and so was every one after it. The fence itself says when it is over. */
+static int fence_event_wait(u64 v)
+{
+    const ULONGLONG until = GetTickCount64() + 2000;
+    while (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < v) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= until) return 0;
+        WaitForSingleObject(s_d3d.fence_event, (DWORD)(until - now));
+    }
+    return 1;
+}
+
 static void wait_for_gpu_once(void)
 {
     u32 fi = s_d3d.frame_index;
@@ -5186,7 +5207,7 @@ static void wait_for_gpu_once(void)
          * carry on (subsequent D3D calls fail visibly but the game keeps
          * running headless). */
         for (int tries = 0; tries < 3; tries++) {
-            if (WaitForSingleObject(s_d3d.fence_event, 2000) != WAIT_TIMEOUT)
+            if (fence_event_wait(v))
                 return;
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
@@ -5219,7 +5240,8 @@ static void wait_for_gpu_once(void)
 #define PP_SLOT_HUD_N    36u
 #define PP_SLOT_UP(out, fi) (40u + 3u * ((out) * FRAME_COUNT + (fi)))   /* the upscaler's output, the frame, the picture */
 #define PP_SLOT_GRADE(out) (40u + 6u * FRAME_COUNT + (out))   /* the upscaler's output as a UAV, for the grade (s_grade) */
-#define PP_SRV_SLOTS     (42u + 6u * FRAME_COUNT)
+#define PP_SLOT_MENU     (42u + 6u * FRAME_COUNT)   /* the port's panel (menu_draw) */
+#define PP_SRV_SLOTS     (43u + 6u * FRAME_COUNT)
 _Static_assert(PP_SLOT_AA_OUT < 8u && PP_SLOT_AA_W + 3u <= 20u && PP_SLOT_AA_N(FRAME_COUNT) <= PP_SLOT_HUD,
                "pp_srv_heap: the SMAA tables of FRAME_COUNT display targets overlap");
 
@@ -5317,7 +5339,7 @@ static void pp_tmp_create(void)
 
 /* graphics.vibrance and graphics.contrast = off | low | medium | high | max (issue #26): a grade at the end of the
  * presentation pass, on the scaled picture, before the port's overlay. The game's HUD and menus are in the picture
- * and go through it too. Both are read once and put in the shaders as constants:
+ * and go through it too. Both are put in the shaders as constants, which are built again when they change (pp_again):
  *   contrast  an S-curve on the luminance through P (by K), the colour scaled with it: the tones above P lighter,
  *             those just below it a little darker, deep shadows as they were, black and white kept. Its middle was
  *             0.5 (a plain smoothstep) up to 0.3.1: in this game most of a frame is far below that, so Max halved
@@ -5472,9 +5494,22 @@ static void grade_dispatch(ID3D12Resource* img, u32 out)
     cl->lpVtbl->ResourceBarrier(cl, 1, &u);
 }
 
+static D3D12_GRAPHICS_PIPELINE_STATE_DESC s_pp_pd;   /* the presentation pass's, from pp_build */
+
 /* One triangle over the whole target; the pixel shader samples the display
  * target, or for FSR 1, EASU into pp_tmp and RCAS from it (rsx_fsr1.c). */
 static int up_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd);
+static int pp_build(int first);
+
+/* The settings the pass's pipelines are built from, in one string. */
+static char s_pp_key[160];
+static void pp_key(char out[160])
+{
+    snprintf(out, 160, "%s %s %s %s", ps3_settings_str("graphics", "scaling", NULL, "bilinear"),
+             ps3_settings_str("graphics", "sharpening", NULL, "high"),
+             ps3_settings_str("graphics", "vibrance", NULL, "off"),
+             ps3_settings_str("graphics", "contrast", NULL, "off"));
+}
 
 static int pp_init(void)
 {
@@ -5504,8 +5539,17 @@ static int pp_init(void)
         }
     }
 
-    grade_read();
     if (pp_root_create(1, &s_d3d.pp_root) != 0) return -1;
+    return pp_build(1);
+}
+
+/* The pass's pipelines as the settings are: at the start (first), with all that goes by them, and again from
+ * live_apply, with the GPU idle. */
+static int pp_build(int first)
+{
+    HRESULT hr;
+    grade_read();
+    pp_key(s_pp_key);
     ID3DBlob* err = NULL;
 
     static const char hlsl[] =
@@ -5578,7 +5622,7 @@ static int pp_init(void)
         /* dlss: NGX and DLSS on this device now, so that what cannot run falls back to FSR 3 before anything is made
          * for it. The DLL is looked for beside the exe and in its dlss folder (D3D12_DLSS_DIR), where the launcher
          * puts it. */
-        if (ps3_settings_ieq(sc, "dlss")) {
+        if (first && ps3_settings_ieq(sc, "dlss")) {
             char why[192] = "this build has no DLSS";
 #ifdef PS3RECOMP_DLSS
             wchar_t exe[MAX_PATH] = L"", dir[MAX_PATH] = L"";
@@ -5611,7 +5655,7 @@ static int pp_init(void)
                 sc = "fsr3";
             }
         }
-        if (ps3_settings_ieq(sc, "fsr3") && !s_up.dlss) {
+        if (first && ps3_settings_ieq(sc, "fsr3") && !s_up.dlss) {
             s_up.want = !s_fsr3_refused && rsx_fsr3_available();
             if (!s_up.want)
                 printf("[D3D12] graphics.scaling = fsr3: %s; FSR 1%c",
@@ -5655,12 +5699,20 @@ static int pp_init(void)
             pp_tmp_create();
         }
     }
+    if (!first) {
+        vsb->lpVtbl->Release(vsb);
+        if (s_up.want && grade_init() != 0 && s_grade.pso) {
+            s_grade.pso->lpVtbl->Release(s_grade.pso);
+            s_grade.pso = NULL;
+        }
+        return 0;
+    }
     if (s_up.want && up_init(pd) != 0) {
         printf("[D3D12] the upscaler's last pass failed; FSR 1%c", 10);
         s_up.want = 0;
     }
-    vsb->lpVtbl->Release(vsb);
     ov_init(pd);
+    s_pp_pd = pd;   /* for SMAA turned on later: its vertex shader stays */
     /* graphics.antialiasing = off (the default) | smaa */
     {
         const char* aa = ps3_settings_str("graphics", "antialiasing", NULL, "off");
@@ -5855,15 +5907,17 @@ static OvTrophy* ovt_current(ULONGLONG now)
 }
 
 /* display.show_fps: 0 off, 1 the title bar (the default), 2 overlay (the neon panel), 3 stats (the
- * stats panel, for diagnosis: the loads, memory, the GPU's and the CPU's names). Read once. */
+ * stats panel, for diagnosis: the loads, memory, the GPU's and the CPU's names). Read once, and by live_apply. */
+static volatile int s_show_fps = -1;
+static int show_fps_read(void)
+{
+    const char* s = ps3_settings_str("display", "show_fps", NULL, "title");
+    return ps3_settings_ieq(s, "off") ? 0 : ps3_settings_ieq(s, "overlay") ? 2 : ps3_settings_ieq(s, "stats") ? 3 : 1;
+}
 static int d3d12_show_fps(void)
 {
-    static int v = -1;
-    if (v < 0) {
-        const char* s = ps3_settings_str("display", "show_fps", NULL, "title");
-        v = ps3_settings_ieq(s, "off") ? 0 : ps3_settings_ieq(s, "overlay") ? 2 : ps3_settings_ieq(s, "stats") ? 3 : 1;
-    }
-    return v;
+    if (s_show_fps < 0) s_show_fps = show_fps_read();
+    return s_show_fps;
 }
 
 /* The stats panel (display.show_fps = overlay), top right: how busy the GPU, the CPU and the guest's
@@ -5887,6 +5941,7 @@ static volatile LONG s_ovs_vram_mb, s_ovs_ram_mb, s_ovs_ram_total_mb;   /* from 
 static int (*s_ovs_line)(char* out, int max);   /* the game's line at the panel's foot */
 
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max)) { s_ovs_line = fn; }
+static int s_gts_v = -1;   /* gts_on: the GPU's times are taken; -1 to be looked at */
 static int ovs_on(void) { return d3d12_show_fps() >= 2; }        /* a panel: either */
 static int ovs_stats_on(void) { return d3d12_show_fps() == 3; }  /* the stats panel */
 
@@ -6670,12 +6725,12 @@ static DWORD WINAPI ovs_painter(LPVOID arg)
 }
 
 /* The overlay's items over the back buffer at rtv, after the scaling pass. */
-/* display.shader_hint (on by default): the shader build indicator. Read once. */
+/* display.shader_hint (on by default): the shader build indicator. Read once, and by live_apply. */
+static int s_ovi_on = -1;
 static int ovi_on(void)
 {
-    static int v = -1;
-    if (v < 0) v = ps3_settings_bool("display", "shader_hint", "D3D12_SHADER_HINT", 1);
-    return v;
+    if (s_ovi_on < 0) s_ovi_on = ps3_settings_bool("display", "shader_hint", "D3D12_SHADER_HINT", 1);
+    return s_ovi_on;
 }
 
 static float ovi_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
@@ -7372,6 +7427,8 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     }
 }
 
+static void ovs_start(void);
+
 /* The overlay's texture, uploads and pipeline; part of pp_init. Without them
  * the game runs as before, with no overlay. */
 static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd)
@@ -7441,8 +7498,14 @@ static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd)
         ps3_sysdlg_drawn();   /* the system's questions have somewhere to show */
         ps3_sysdlg_set_quit(d3d12_quit_asked);   /* and Select and Start held can close the game */
     }
+    if (s_d3d.ov_pso && ovs_on()) ovs_start();
+}
+
+/* The threads of the panels: at the start, or as a panel is first asked for. */
+static void ovs_start(void)
+{
     static int started;
-    if (s_d3d.ov_pso && ovs_on() && !started) {
+    if (!started) {
         started = 1;
         InitializeCriticalSection(&s_ovs_lock);
         typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
@@ -7665,6 +7728,8 @@ static void aa_finish(void)
     pp_barrier(s_d3d.aa_blend, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     pp_barrier(s_d3d.aa_out, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 }
+
+static void menu_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv);
 
 /* The display target into the swap chain's buffer, for a frame that is
  * presented, through the presentation pass: bilinear or sharp bilinear in one
@@ -8203,10 +8268,232 @@ static void present_to_backbuffer(u32 fi)
         post_final(bb, bb_rtv, sharpened);
     }
     ov_draw(fi, bb_rtv);
+    menu_draw(fi, bb_rtv);
     if (s_d3d.aa_on && !up) aa_finish();
     pp_barrier(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     pp_barrier(disp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     hdr_encode(fi);
+}
+
+/* ---------------------------------------------------------------------------
+ * Settings that change while the title runs (rsx_d3d12_backend_settings_changed)
+ * -----------------------------------------------------------------------*/
+static volatile LONG s_live_dirty;
+void rsx_d3d12_backend_settings_changed(void) { InterlockedExchange(&s_live_dirty, 1); }
+
+int rsx_d3d12_backend_live(const char* section, const char* key)
+{
+    const int fg = s_fg_mode != 0;
+    if (ps3_settings_ieq(section, "display")) {
+        if (ps3_settings_ieq(key, "vsync")) return !fg && (s_d3d.tearing || d3d12_vsync_off());
+        if (ps3_settings_ieq(key, "show_fps")) return s_d3d.ov_pso != NULL;
+        return ps3_settings_ieq(key, "shader_hint");
+    }
+    if (!ps3_settings_ieq(section, "graphics")) return 0;
+    if (ps3_settings_ieq(key, "vibrance") || ps3_settings_ieq(key, "contrast")) return 1;
+    if (ps3_settings_ieq(key, "anisotropy")) return s_d3d.samp_heap != NULL;
+    if (ps3_settings_ieq(key, "sharpening")) return !s_up.dlss;
+    if (ps3_settings_ieq(key, "scaling")) return !s_up.want;
+    if (ps3_settings_ieq(key, "antialiasing")) return !s_up.want && !fg;
+    if (ps3_settings_ieq(key, "deband") || ps3_settings_ieq(key, "cas")) return !fg;
+    return 0;
+}
+
+static volatile int s_aniso = -1;   /* graphics.anisotropy (rsx_aniso_setting); -1 to be read */
+static int rsx_aniso_setting(void);
+static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s);
+static void vp_sampler_write(u32 i, const D3D12_SAMPLER_DESC* s);
+static int gts_make(void);
+
+/* The presentation's pipelines built again; the ones there were come back if that fails. The GPU is idle. */
+static void pp_again(void)
+{
+    ID3D12PipelineState* const old[4] = { s_d3d.pp_pso, s_d3d.pp_pso_easu, s_d3d.pp_pso_rcas, s_grade.pso };
+    ID3D12RootSignature* const old_root = s_grade.root;
+    const int mode = s_d3d.pp_mode;
+    const float stops = s_d3d.pp_stops;
+    s_d3d.pp_pso = s_d3d.pp_pso_easu = s_d3d.pp_pso_rcas = s_grade.pso = NULL;
+    s_grade.root = NULL;
+    if (s_d3d.pp_tmp) { s_d3d.pp_tmp->lpVtbl->Release(s_d3d.pp_tmp); s_d3d.pp_tmp = NULL; }
+    if (pp_build(0) != 0) {
+        s_d3d.pp_pso = old[0]; s_d3d.pp_pso_easu = old[1]; s_d3d.pp_pso_rcas = old[2]; s_grade.pso = old[3];
+        s_grade.root = old_root;
+        s_d3d.pp_mode = mode;
+        s_d3d.pp_stops = stops;
+        if (mode == 2 && stops >= 0.0f) pp_tmp_create();
+        return;
+    }
+    for (int i = 0; i < 4; i++)
+        if (old[i]) old[i]->lpVtbl->Release(old[i]);
+    if (old_root) old_root->lpVtbl->Release(old_root);
+}
+
+/* Every sampler made so far, again and in its place, with graphics.anisotropy as it is now. The GPU is idle. */
+static void samplers_again(void)
+{
+    for (u32 i = 2; i < s_d3d.samp_n; i++) {
+        D3D12_SAMPLER_DESC s;
+        rsx_sampler_desc(s_d3d.samp_key[i], &s);
+        vp_sampler_write(i, &s);
+    }
+}
+
+/* After a present, on the thread that presents: no batch of the frame is cut in two. */
+static void live_apply(void)
+{
+    if (!InterlockedExchange(&s_live_dirty, 0)) return;
+    const int fps = show_fps_read();
+    if (fps != s_show_fps && (fps < 2 || s_d3d.ov_pso)) {
+        if (fps >= 2) ovs_start();
+        if (s_show_fps == 1 && s_d3d.hwnd) SetWindowTextA(s_d3d.hwnd, g_rsx_title_base);
+        s_show_fps = fps;
+        if (fps >= 2 && !s_gts_v) s_gts_v = gts_make();
+    }
+    s_ovi_on = ps3_settings_bool("display", "shader_hint", "D3D12_SHADER_HINT", 1);
+    if (rsx_d3d12_backend_live("display", "vsync"))
+        s_vsync_off = !ps3_settings_bool("display", "vsync", "D3D12_VSYNC", 1);
+    post_settings();
+
+    char key[160];
+    pp_key(key);
+    const int again = strcmp(key, s_pp_key) != 0;
+    const int an = s_aniso;
+    s_aniso = -1;
+    const int samplers = s_d3d.samp_heap && rsx_aniso_setting() != an;
+    const int aa = ps3_settings_ieq(ps3_settings_str("graphics", "antialiasing", NULL, "off"), "smaa");
+    const int smaa = rsx_d3d12_backend_live("graphics", "antialiasing") && aa != s_d3d.aa_on;
+    if (!again && !samplers && !smaa) return;
+    wait_for_gpu();
+    if (again) pp_again();
+    if (samplers) samplers_again();
+    if (smaa) {
+        static int made;   /* what it draws with stays once it is there; -1: it cannot be had */
+        if (s_d3d.aa_pso[2]) made = 1;
+        if (aa && !made) {
+            made = aa_init(s_pp_pd) == 0 ? 1 : -1;
+            if (made < 0) printf("[D3D12] SMAA unavailable; off%c", 10);
+        }
+        s_d3d.aa_on = aa && made > 0;
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * The port's panel (rsx_d3d12_backend_panel)
+ * -----------------------------------------------------------------------*/
+#define MENU_W 1600u
+#define MENU_H 1200u
+static SRWLOCK s_menu_lock = SRWLOCK_INIT;   /* over the next three */
+static u8* s_menu_px;                         /* MENU_W wide */
+static u32 s_menu_w, s_menu_h;
+static volatile LONG s_menu_seq;
+static ID3D12Resource *s_menu_tex, *s_menu_up[FRAME_COUNT];   /* the presenting thread's */
+static u8* s_menu_map[FRAME_COUNT];
+
+u32 rsx_d3d12_backend_view_height(void) { return s_d3d.device ? s_d3d.bb_h : 0; }
+
+void rsx_d3d12_backend_panel(const void* rgba, u32 w, u32 h)
+{
+    if (w > MENU_W || h > MENU_H) return;
+    AcquireSRWLockExclusive(&s_menu_lock);
+    if (rgba && w && h && !s_menu_px) s_menu_px = (u8*)malloc((size_t)MENU_W * MENU_H * 4);
+    if (rgba && w && h && s_menu_px) {
+        for (u32 y = 0; y < h; y++)
+            memcpy(s_menu_px + (size_t)y * MENU_W * 4, (const u8*)rgba + (size_t)y * w * 4, (size_t)w * 4);
+        s_menu_w = w;
+        s_menu_h = h;
+    } else {
+        s_menu_w = s_menu_h = 0;
+    }
+    InterlockedIncrement(&s_menu_seq);
+    ReleaseSRWLockExclusive(&s_menu_lock);
+}
+
+/* Its texture and uploads, when it is first shown. */
+static int menu_make(void)
+{
+    static int tried;
+    if (tried) return s_menu_tex && s_menu_map[FRAME_COUNT - 1];
+    tried = 1;
+    s_menu_tex = aa_texture(DXGI_FORMAT_R8G8B8A8_UNORM, MENU_W, MENU_H, 0);
+    if (!s_menu_tex) return 0;
+    D3D12_HEAP_PROPERTIES hp = {0};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC ub = {0};
+    ub.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    ub.Width = (u64)MENU_W * 4 * MENU_H;
+    ub.Height = 1; ub.DepthOrArraySize = 1; ub.MipLevels = 1; ub.SampleDesc.Count = 1;
+    ub.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        D3D12_RANGE none = {0, 0};
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &ub,
+                D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&s_menu_up[i])) ||
+            FAILED(s_menu_up[i]->lpVtbl->Map(s_menu_up[i], 0, &none, (void**)&s_menu_map[i])))
+            return 0;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h;
+    s_d3d.pp_srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &h);
+    h.ptr += PP_SLOT_MENU * s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+        s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_menu_tex, NULL, h);
+    return 1;
+}
+
+static void menu_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+    if (!s_menu_w || !s_d3d.ov_pso || !menu_make()) return;
+    static LONG in_tex;
+    static u32 w, h;
+    static int filled;   /* the texture has left COMMON */
+    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+    if (in_tex != s_menu_seq) {
+        AcquireSRWLockShared(&s_menu_lock);
+        in_tex = s_menu_seq;
+        w = s_menu_w;
+        h = s_menu_h;
+        for (u32 y = 0; y < h; y++)
+            memcpy(s_menu_map[fi] + (size_t)y * MENU_W * 4, s_menu_px + (size_t)y * MENU_W * 4, (size_t)w * 4);
+        ReleaseSRWLockShared(&s_menu_lock);
+        if (!w) return;
+        pp_barrier(s_menu_tex, filled ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON,
+                   D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dl = {0}, sl = {0};
+        dl.pResource = s_menu_tex;
+        dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        sl.pResource = s_menu_up[fi];
+        sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        sl.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sl.PlacedFootprint.Footprint.Width = MENU_W;
+        sl.PlacedFootprint.Footprint.Height = MENU_H;
+        sl.PlacedFootprint.Footprint.Depth = 1;
+        sl.PlacedFootprint.Footprint.RowPitch = MENU_W * 4;
+        filled = 1;
+        const D3D12_BOX box = { 0, 0, 0, w, h, 1 };
+        cl->lpVtbl->CopyTextureRegion(cl, &dl, 0, 0, 0, &sl, &box);
+        pp_barrier(s_menu_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    if (!w) return;
+    const float bw = (float)s_d3d.bb_w, bh = (float)s_d3d.bb_h;
+    const float x = floorf(bh * 0.04f), y = floorf((bh - (float)h) * 0.5f);
+    const float c[16] = {
+        x / bw * 2.0f - 1.0f, 1.0f - y / bh * 2.0f,
+        (x + (float)w) / bw * 2.0f - 1.0f, 1.0f - (y + (float)h) / bh * 2.0f,
+        0.0f, 0.0f, (float)w / (float)MENU_W, (float)h / (float)MENU_H };
+    D3D12_GPU_DESCRIPTOR_HANDLE srv;
+    s_d3d.pp_srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.pp_srv_heap, &srv);
+    srv.ptr += PP_SLOT_MENU * s_d3d.device->lpVtbl->GetDescriptorHandleIncrementSize(
+        s_d3d.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, bw, bh, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, (LONG)s_d3d.bb_w, (LONG)s_d3d.bb_h };
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.pp_root);
+    cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_d3d.pp_srv_heap);
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, srv);
+    cl->lpVtbl->SetPipelineState(cl, s_d3d.ov_pso);
+    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+    cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
+    cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
 }
 
 static double s_rf_last_submit;   /* RF_WAITLOG: when the last batch was submitted */
@@ -8229,7 +8516,7 @@ static void move_to_next_frame(void)
     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
-        if (WaitForSingleObject(s_d3d.fence_event, 2000) == WAIT_TIMEOUT) {
+        if (!fence_event_wait(s_d3d.fence_values[s_d3d.frame_index])) {
             HRESULT rr = s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device);
             const u64 got = s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence);
             s_stuck_fence = got + 1;
@@ -10147,16 +10434,17 @@ static D3D12_TEXTURE_ADDRESS_MODE rsx_wrap(u32 w)
 /* graphics.anisotropy = game (the title's own, the default) or 2, 4, 8, 16:
  * a sampler that filters linearly both ways becomes anisotropic at that level,
  * or at the title's when it asks for more. Point-sampled lookups stay as they
- * are; they are often data, not pictures. Read once. */
+ * are; they are often data, not pictures. Read once, and by live_apply. */
 static int rsx_aniso_setting(void)
 {
-    static int v = -1;
+    int v = s_aniso;
     if (v >= 0) return v;
     const char* s = ps3_settings_str("graphics", "anisotropy", NULL, "game");
     const long n = ps3_settings_ieq(s, "game") ? 0 : strtol(s, NULL, 10);
     v = (n == 2 || n == 4 || n == 8 || n == 16) ? (int)n : 0;
     if (!v && !ps3_settings_ieq(s, "game"))
         printf("[D3D12] graphics.anisotropy = %s is not game, 2, 4, 8 or 16; the title's\n", s);
+    s_aniso = v;
     return v;
 }
 
@@ -15577,7 +15865,7 @@ static int fg_targets(void)
         nd.Texture2D.MipLevels = 1;
         struct { u32 slot; ID3D12Resource* res; } v[] = {
             { PP_SLOT_HUD, s_fg.hud_src }, { PP_SLOT_HUD_E, s_fg.hud_src }, { PP_SLOT_HUD_E + 1, NULL }, { PP_SLOT_HUD_E + 2, NULL },
-            { PP_SLOT_HUD_N, s_fg.hud_src }, { PP_SLOT_HUD_N + 1, s_d3d.aa_on ? s_d3d.aa_blend : NULL }, { PP_SLOT_HUD_N + 2, NULL },
+            { PP_SLOT_HUD_N, s_fg.hud_src }, { PP_SLOT_HUD_N + 1, s_d3d.aa_blend }, { PP_SLOT_HUD_N + 2, NULL },
         };
         for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
             D3D12_CPU_DESCRIPTOR_HANDLE h = base;
@@ -15594,7 +15882,7 @@ static int fg_targets(void)
         if (FAILED(dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, read, NULL,
                 &IID_ID3D12Resource, (void**)&s_fg.hud_out[i])))
             return 0;
-        if (s_up.want && s_grade.pso) {
+        if (s_up.want) {   /* for the grade, which may be turned on later */
             D3D12_CPU_DESCRIPTOR_HANDLE hu = base;
             hu.ptr += PP_SLOT_GRADE(i) * inc;
             dev->lpVtbl->CreateUnorderedAccessView(dev, s_fg.hud_out[i], NULL, NULL, hu);
@@ -17067,11 +17355,15 @@ static ID3D12Resource* s_gps_rb;
 static GpsPass s_gps[FRAME_COUNT][GPS_MAX];
 static int s_gps_n[FRAME_COUNT];        /* timestamps of the frame on index fi */
 static int s_gps_rd_slot = -1, s_gps_rd_n;
+static int gts_make(void);
 static int gts_on(void)
 {
-    static int v = -1;
-    if (v >= 0) return v;
-    v = 0;
+    if (s_gts_v < 0) { s_gts_v = 0; s_gts_v = gts_make(); }
+    return s_gts_v;
+}
+static int gts_make(void)
+{
+    int v = 0;
     if (!(rsx_census_secs() || ovs_on()) || !s_d3d.device || !s_d3d.cmd_queue) return v;
     D3D12_QUERY_HEAP_DESC qd;
     memset(&qd, 0, sizeof qd);
@@ -19899,6 +20191,7 @@ skip_dump_consider: ;
 
     move_to_next_frame();
     if (s_present_this_frame) bb_resize();
+    if (s_present_this_frame) live_apply();
 
     s_d3d.frame_count++;
     if (s_present_this_frame && ovs_on()) ovs_present();
@@ -23390,6 +23683,9 @@ void rsx_d3d12_backend_shutdown(void)
         if (s_d3d.ov_tex) s_d3d.ov_tex->lpVtbl->Release(s_d3d.ov_tex);
         for (u32 i = 0; i < FRAME_COUNT; i++)
             if (s_d3d.ov_up[i]) s_d3d.ov_up[i]->lpVtbl->Release(s_d3d.ov_up[i]);
+        if (s_menu_tex) s_menu_tex->lpVtbl->Release(s_menu_tex);
+        for (u32 i = 0; i < FRAME_COUNT; i++)
+            if (s_menu_up[i]) s_menu_up[i]->lpVtbl->Release(s_menu_up[i]);
         if (s_d3d.shot_buf) s_d3d.shot_buf->lpVtbl->Release(s_d3d.shot_buf);
         for (int i = 0; i < 3; i++)
             if (s_d3d.aa_pso[i]) s_d3d.aa_pso[i]->lpVtbl->Release(s_d3d.aa_pso[i]);

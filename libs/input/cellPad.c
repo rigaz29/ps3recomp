@@ -1971,6 +1971,18 @@ static void pad_rp_apply(const PadRpReport* r, PadHostState* hs)
  * were fixed.) These used to be redeclared here with a 64-bit address
  * parameter, which conflicts with the header now that it is included. */
 
+static ps3_pad_filter_fn s_pad_filter;
+void ps3_pad_set_filter(ps3_pad_filter_fn fn) { s_pad_filter = fn; }
+
+/* Nothing pressed and the sticks in the middle. */
+static void pad_at_rest(CellPadData* data)
+{
+    data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = 0;
+    data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = 0;
+    for (int i = CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X; i <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y; i++) data->button[i] = 0x80;
+    for (int i = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; i <= CELL_PAD_BTN_OFFSET_PRESS_R2; i++) data->button[i] = 0;
+}
+
 s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
 {
     { static int _once = 0;
@@ -2333,13 +2345,11 @@ emit:
             ps3_sysdlg_pad(((unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8) |
                                (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF),
                            data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]);
-        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = 0;
-        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = 0;
-        for (int _i = CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X; _i <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y; _i++)
-            data->button[_i] = 0x80;
-        for (int _i = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; _i <= CELL_PAD_BTN_OFFSET_PRESS_R2; _i++)
-            data->button[_i] = 0;
+        pad_at_rest(data);
     }
+    /* The port may keep the pad for itself (a camera of its own, a menu over the game): it is handed the report, and
+     * says whether the title gets it or a pad at rest. */
+    if (port_no == 0 && data->len > 0 && s_pad_filter && s_pad_filter(data->button)) pad_at_rest(data);
     if (s_rec && read_ms && port_no == 0 && data->len > 0)
         pad_rec_report(data->button, (s_port_setting[0] & CELL_PAD_SETTING_PRESS_ON) != 0, read_ms);
     {

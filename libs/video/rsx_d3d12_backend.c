@@ -5788,6 +5788,7 @@ static void ov_toast(const char* msg)
     s_toast_until = GetTickCount64() + 2000;
     InterlockedExchangePointer((void* volatile*)&s_toast_msg, (void*)msg);
 }
+void rsx_d3d12_backend_toast(const char* msg) { ov_toast(msg); }
 
 /* Trophy notices (rsx_d3d12_backend_trophy): a queue, each shown in turn at the top centre for six
  * seconds, fading in and out. Any thread adds at the tail; the presenting thread alone takes the head. */

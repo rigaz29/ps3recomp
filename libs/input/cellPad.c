@@ -555,10 +555,24 @@ static PadHostState s_kb;
 
 static int kb_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
+static int s_kb_loaded;
+
+/* See cellPad.h. The map is the poll's: read here under its lock when no poll has yet. */
+int ps3_pad_key_of(const char* line)
+{
+    int vk = 0;
+    pad_lock();
+    pad_step("the keyboard's map");
+    if (!s_kb_loaded) { s_kb_loaded = 1; kb_load_map(); }
+    for (int a = 0; a < KB_BTN + KB_AXIS && !vk; a++)
+        if (!strcmp(a < KB_BTN ? s_kb_btn[a].name : s_kb_axis[a - KB_BTN].name, line)) vk = s_kb_vk[a][0];
+    pad_unlock();
+    return vk;
+}
+
 static void pad_poll_keyboard(void)
 {
-    static int loaded;
-    if (!loaded) { loaded = 1; kb_load_map(); }
+    if (!s_kb_loaded) { s_kb_loaded = 1; kb_load_map(); }
     PadHostState* hs = &s_kb;
     pad_host_release(hs);
     hs->connected = 1;
@@ -762,7 +776,7 @@ static int s_port_owner[PAD_MAX_HOST_PORTS];
 #define PAD_SDL_FUNCS(X) X(SetHint) X(InitSubSystem) X(GetError) X(GetVersion) X(SetJoystickEventsEnabled)        \
     X(SetGamepadEventsEnabled) X(UpdateGamepads) X(GetGamepads) X(free) X(GetGamepadPathForID) X(GetGamepadNameForID) \
     X(GetGamepadGUIDForID) X(OpenGamepad) X(CloseGamepad) X(GamepadConnected) X(GetGamepadButton) X(GetGamepadAxis) \
-    X(RumbleGamepad) X(GetGamepadName)
+    X(RumbleGamepad) X(GetGamepadName) X(GetGamepadType)
 #define PAD_SDL_PTR(n) static __typeof__(&SDL_##n) p_SDL_##n;
 PAD_SDL_FUNCS(PAD_SDL_PTR)
 
@@ -781,6 +795,7 @@ static SDL_Gamepad*   s_sdl_pad[PAD_MAX_HOST_PORTS];         /* port p's control
 static SDL_JoystickID s_sdl_pad_id[PAD_MAX_HOST_PORTS];
 static SDL_GUID       s_sdl_port_guid[PAD_MAX_HOST_PORTS];   /* the last one each port had: it gets the port back */
 static int            s_sdl_port_had[PAD_MAX_HOST_PORTS];
+static int            s_sdl_pad_kind[PAD_MAX_HOST_PORTS];    /* PS3_PAD_KIND_*, by SDL's type of it */
 static unsigned long long s_sdl_scan_ms;                     /* the last look for new ones (pad_now_ms) */
 #define PAD_SDL_RESCAN_MS 500
 
@@ -847,6 +862,20 @@ static int pad_sdl_is_xinput(SDL_JoystickID id)
     return 0;
 }
 
+/* Whose buttons a controller of this SDL type has. */
+static int pad_sdl_kind(SDL_GamepadType t)
+{
+    switch (t) {
+    case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5:
+        return PS3_PAD_KIND_PLAYSTATION;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        return PS3_PAD_KIND_NINTENDO;
+    default:
+        return PS3_PAD_KIND_XBOX;
+    }
+}
+
 /* Port p's rumble state to its controller, with a fresh duration: SDL's runs out (see PAD_RUMBLE_HOLD_MS). */
 static void pad_sdl_rumble_send(int p)
 {
@@ -905,6 +934,7 @@ static void pad_sdl_scan(const int* xi)
         s_sdl_pad_id[port] = id;
         s_sdl_port_guid[port] = guid;
         s_sdl_port_had[port] = 1;
+        s_sdl_pad_kind[port] = pad_sdl_kind(p_SDL_GetGamepadType(gc));
         memset(&s_rumble[port], 0, sizeof s_rumble[port]);   /* nothing left over from before */
         p_SDL_RumbleGamepad(gc, 0, 0, 0);
         const char* name = p_SDL_GetGamepadName(gc);
@@ -1346,6 +1376,59 @@ static unsigned long long pad_now_ms(void)
 #endif
 }
 
+#if PAD_BACKEND_XINPUT
+/* ps3_pad_kind (cellPad.h): kept by each poll, before the keyboard goes into port 0's state. Only something new
+ * counts, not what is held: a stick that drifts, or a trigger left resting on something, does not keep the keyboard
+ * from being the one in use. */
+static volatile long s_pad_kind;
+int ps3_pad_kind(void) { return (int)s_pad_kind; }
+
+static int pad_port_kind(int p)
+{
+#if PAD_SDL3
+    if (s_port_owner[p] == PAD_OWN_SDL) return s_sdl_pad_kind[p];
+#endif
+    return PS3_PAD_KIND_XBOX;
+}
+
+typedef struct { u16 buttons; u8 pushed; } PadSeen;   /* pushed: bit 0 the left stick, bit 1 the right */
+static int pad_news(PadSeen* seen, const PadHostState* hs)
+{
+    const u8 at[2][2] = { { hs->analog_lx, hs->analog_ly }, { hs->analog_rx, hs->analog_ry } };
+    const u16 before = seen->buttons;
+    int news = (hs->buttons & ~before) != 0;
+    seen->buttons = hs->buttons;
+    for (int s = 0; s < 2; s++) {
+        const int dx = abs((int)at[s][0] - 128), dy = abs((int)at[s][1] - 128), reach = dx > dy ? dx : dy;
+        if (reach >= 64 && !(seen->pushed & (1u << s))) { seen->pushed |= (u8)(1u << s); news = 1; }
+        else if (reach < 40) seen->pushed &= (u8)~(1u << s);
+    }
+    return news;
+}
+
+/* kb: the keyboard as this poll read it, NULL when it is not read; pads: whether the controllers were. */
+static void pad_track_kind(const PadHostState* kb, int pads)
+{
+    static PadSeen seen[PAD_MAX_HOST_PORTS], kb_seen;
+    static int by = -1;   /* the port the kind is of; PAD_MAX_HOST_PORTS the keyboard, -1 none yet */
+    static int pressed;   /* by: by a press, not only for being there */
+    int first = -1, now = by;
+    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+        if (!pads || !s_host_state[p].connected) {
+            memset(&seen[p], 0, sizeof seen[p]);
+            if (by == p) { now = by = -1; pressed = 0; }
+            continue;
+        }
+        if (first < 0) first = p;
+        if (pad_news(&seen[p], &s_host_state[p])) { now = p; pressed = 1; }
+    }
+    if (kb && pad_news(&kb_seen, kb)) { now = PAD_MAX_HOST_PORTS; pressed = 1; }
+    if (!pressed) now = first >= 0 ? first : kb ? PAD_MAX_HOST_PORTS : -1;
+    by = now;
+    s_pad_kind = now < 0 ? PS3_PAD_KIND_NONE : now == PAD_MAX_HOST_PORTS ? PS3_PAD_KIND_KEYBOARD : pad_port_kind(now);
+}
+#endif
+
 static void pad_poll_backend(void)
 {
     static unsigned long long s_last_ms = 0;
@@ -1383,9 +1466,15 @@ static void pad_poll_backend(void)
     if (dev == PAD_DEV_AUTO || dev == PAD_DEV_KEYBOARD) {
         pad_step("GetAsyncKeyState");
         pad_poll_keyboard();
+#if PAD_BACKEND_XINPUT
+        pad_track_kind(&s_kb, dev == PAD_DEV_AUTO);
+#endif
         if (dev == PAD_DEV_KEYBOARD || !s_host_state[0].connected) s_host_state[0] = s_kb;
         else pad_kb_beside(&s_host_state[0], &s_kb);
     }
+#if PAD_BACKEND_XINPUT
+    else pad_track_kind(NULL, dev == PAD_DEV_PAD);
+#endif
 #endif
     pad_track_assign();
     if (s_sampling)

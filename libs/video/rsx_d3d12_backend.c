@@ -584,7 +584,8 @@ typedef struct {
                          * its heap block and bytes are the picture's, never this slot's; 0 = res is its own */
     u8 pic_wait;        /* the port is reading a picture for it (RSX_TEXPIC_LATER): res is the guest's own until */
     u32 pic_gen;        /* rsx_tex_pictures_gen() as last asked; ready() is asked when it moves on */
-    u64 pic_id;         /* the texture's id, for ready() */
+    u64 pic_id;         /* the texture's id, for ready() and state() */
+    u32 pic_state;      /* the port's state() of it at the upload: not 0 for one whose picture may become another */
 } VPTexSlot;
 /* Textures held at once. Four was enough for a UI/atlas-style frame but not for
  * a scene: every draw past the fourth got slot -1 from vp_upload_tex_slot and
@@ -12939,16 +12940,18 @@ static int tex_picture_fits(const rsx_tex_picture* p, u32 fmt)
 /* A port's picture in this texture's place (rsx_tex_replace.h), asked at each upload of a 2D texture of a format
  * it can name: its id worked out only while the hooks are set, its level 0 decoded to RGBA only for a picture made
  * over the guest's own or for the dump. 1 with *pic when there is one, 0 none, RSX_TEXPIC_LATER while the port
- * reads it (*id and *gen then say what to ask ready() for, and from when). */
+ * reads it (*id and *gen then say what to ask ready() for, and from when). *state: the port's state() of the id. */
 static int tex_take_picture(const u8* src, u32 w, u32 h, u32 fmt, const rsx_tex_layout* tl, rsx_tex_picture* pic,
-                            u64* id_out, u32* gen_out)
+                            u64* id_out, u32* gen_out, u32* state_out)
 {
     const rsx_tex_hooks* hk = rsx_tex_get_hooks();
     if (!hk || !rsx_tex_replaceable(fmt) || w > 8192u || h > 8192u) return 0;
+    if (hk->size && !hk->size(w, h)) return 0;
     const double t0 = perf_now();
     const u64 id = rsx_tex_id(src, w, h, fmt, tl);
     *id_out = id;
     *gen_out = rsx_tex_pictures_gen();   /* before the ask: a picture made ready after it moves this on */
+    *state_out = hk->state ? hk->state(id) : 0u;
     const int has = hk->has ? hk->has(id) : 0;
     u8* base = NULL;
     if (has == 2 || hk->dump) {
@@ -12973,8 +12976,11 @@ static int tex_take_picture(const u8* src, u32 w, u32 h, u32 fmt, const rsx_tex_
     free(base);
     s_tex_decode_s += perf_now() - t0;
     if (got == 1) {
+        static u64 said[64];   /* each id once: a button's icon is uploaded again for every copy of it, and as it changes */
         static int n = 0;
-        if (PS3_LOG_FIRST(n, 32))
+        int k = 0;
+        while (k < n && said[k] != id) k++;
+        if (k == n && n < 64 && (said[n++] = id, 1))
             fprintf(stderr, "[tex] %016llx %ux%u fmt %02X: a picture in its place, %ux%u%s%c", (unsigned long long)id,
                     w, h, fmt, pic->w, pic->h, pic->form ? " (its own blocks and chain)" : "", 10);
     }
@@ -13020,16 +13026,17 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         if (c->used) { s_ts_out = TS_HIT; return slot; }   /* already bound this frame */
         static int nocache = -1;                 /* TEX_NOCACHE=1: always re-upload */
         if (nocache < 0) { const char* e = getenv("TEX_NOCACHE"); nocache = e ? atoi(e) : 0; }
-        /* A picture the port was reading for it may be ready: asked only when the port says some picture is. Its
-         * upload then is not a change of the guest's bytes, and not counted as one. */
+        /* A picture the port was reading for it may be ready, or its picture may have become another: asked only when
+         * the port says some picture is. Its upload then is not a change of the guest's bytes, and not counted as one. */
         int recheck = 0;
-        if (c->pic_wait) {
+        if (c->pic_wait || c->pic_state) {
             const u32 g = rsx_tex_pictures_gen();
             if (g != c->pic_gen) {
                 const rsx_tex_hooks* hk = rsx_tex_get_hooks();
                 c->pic_gen = g;
-                recheck = !hk || !hk->ready || hk->ready(c->pic_id);
-                if (!hk) c->pic_wait = 0;
+                if (c->pic_wait) recheck = !hk || !hk->ready || hk->ready(c->pic_id);
+                if (c->pic_state && (!hk || !hk->state || hk->state(c->pic_id) != c->pic_state)) recheck = 1;
+                if (!hk) { c->pic_wait = 0; c->pic_state = 0; }
             }
         }
         /* Held from an earlier frame: re-upload only if the guest bytes
@@ -13173,9 +13180,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     memset(&pic, 0, sizeof pic);
     const int churny = slot >= 0 && s_d3d.vp_tex[slot].churn >= 4;   /* a copy of the frame, a video: not asked */
     u64 pic_id = 0;
-    u32 pic_gen = 0;
+    u32 pic_gen = 0, pic_state = 0;
     const int took = !is_cube && !vol && !churny ? tex_take_picture(vm_base + off, w, h, fmt, &tl, &pic, &pic_id,
-                                                                    &pic_gen) : 0;
+                                                                    &pic_gen, &pic_state) : 0;
     const int repl = took == 1;
     const int pic_later = took == RSX_TEXPIC_LATER;   /* the guest's own now, the picture once the port has read it */
     const u32 repl_kind = repl ? rsx_tex_channels(fmt) : 0u;
@@ -13231,6 +13238,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             t->cube = cube; t->used = 1; t->levels = nlev; t->last_frame = s_d3d.frame_count;
             t->repl = 1; t->res_w = res_w; t->res_h = res_h; t->res_fmt = (u32)res_fmt;
             t->pic_wait = 0;
+            t->pic_state = pic_state; t->pic_id = pic_id; t->pic_gen = pic_gen;
             if (sh_new) t->churn = 0;
             if (!t->linked) vp_tex_link(slot);
             /* The guest's bytes it stands for, checked at each bind as an upload's are (src_bytes below). */
@@ -13790,7 +13798,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     t->cube = cube; t->used = 1; t->levels = nlev;
     t->repl = (u8)repl; t->res_w = res_w; t->res_h = res_h; t->res_fmt = (u32)res_fmt;
     t->pic_wait = (u8)pic_later;   /* the guest's own until the port has read its picture */
-    if (pic_later) { t->pic_id = pic_id; t->pic_gen = pic_gen; }
+    t->pic_state = pic_state;
+    t->pic_id = pic_id; t->pic_gen = pic_gen;
     if (ts_new) t->churn = 0;   /* a slot new to this texture */
     if (!t->linked) vp_tex_link(slot);
     /* A picture with a key: its resource becomes the picture's, for the next texture it stands in for. The slot's

@@ -214,6 +214,18 @@ void cellPad_record_to(const char* path);
  * virtual-key code, or NULL when it has none. */
 const char* ps3_pad_key_name(int vk);
 
+/* What the player plays with, for a port that shows its buttons (Windows): the
+ * controller or the keyboard that last pressed something new (a button, a key,
+ * a stick pushed past half its way); before any press, the first controller
+ * there, else the keyboard. XInput's controllers are Xbox ones, and so is one
+ * SDL3 has no better name for. NONE while there is neither. */
+enum { PS3_PAD_KIND_NONE, PS3_PAD_KIND_XBOX, PS3_PAD_KIND_PLAYSTATION, PS3_PAD_KIND_NINTENDO, PS3_PAD_KIND_KEYBOARD };
+int ps3_pad_kind(void);
+
+/* The virtual-key code of the first key [keyboard] has for one of its lines
+ * ("cross", "l1", "lstick_up"...), 0 for none (Windows). */
+int ps3_pad_key_of(const char* line);
+
 /* For a port's settings window (Windows): how many controllers there are, and
  * in out the first one's name and what reads it ("... (XInput)", "... (SDL3)"),
  * as input.api = api would have it (NULL: as the setting has it). Only looks. */

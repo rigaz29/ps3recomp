@@ -67,6 +67,14 @@ typedef struct {
     /* After a picture() of RSX_TEXPIC_LATER: 1 once asking again gives an answer (the picture, or that there is none).
      * Asked only after rsx_tex_pictures_ready(). NULL: picture() never says later. */
     int (*ready)(u64 id);
+    /* For a texture whose answer changes while the game runs (a button's icon, by the controller in use): a number
+     * that stands for the answer picture() gives now, 0 for a texture whose answer stays. The backend asks picture()
+     * again when the number is another than at the upload; it looks only after rsx_tex_pictures_ready(). NULL: every
+     * answer stays. */
+    u32 (*state)(u64 id);
+    /* Whether a texture of this size may be one the port asks for: one that may not is not named at all, which costs a
+     * pass over its bytes. NULL: any. */
+    int (*size)(u32 w, u32 h);
 } rsx_tex_hooks;
 
 /* The port's hooks; NULL takes them away. Set before the first frame. */

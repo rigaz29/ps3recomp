@@ -10179,9 +10179,10 @@ static DWORD WINAPI wd_worker(LPVOID arg)
 static int fp_dyn_text(const u8* prog, u32 prog_max, u32 fp_ctrl, u32 dshadow, const u8* exp_masks, u32 atest,
                        u32 fp_addr, char* hlsl, size_t cap, u32* nk_out);
 
-/* The jobs of the pixel programs drawn with two targets, or none: from the title's programs, by the text a draw makes
- * of each. s_shc_lock and s_fpb_lock held; s_wd_jobs has room for n more. */
-static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
+/* The jobs of the title's pixel programs, by the text a draw makes of each: for one target those only the .prebuilt file
+ * has (the store's are in already), and once more for those drawn with two targets, or none. s_shc_lock and s_fpb_lock
+ * held; s_wd_jobs has room for 2n more. */
+static void wd_title_pixels(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,
                              const uint16_t* depth, u32 n)
 {
     char* text = (char*)malloc(RSX_FP_HLSL_BUFFER_SIZE);
@@ -10193,7 +10194,7 @@ static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes,
         u32 written = 0;
         const u32 live = rsx_fp_color_exports(ucode[i], bytes[i], c, &written);
         const u32 nrt = (live & 2u) ? 2u : !(written & ~1u) ? 0u : 1u;
-        if (nrt == 1u || fp_dyn_text(ucode[i], bytes[i], c, depth ? depth[i] : 0, NULL, 0, 0, text,
+        if (fp_dyn_text(ucode[i], bytes[i], c, depth ? depth[i] : 0, NULL, 0, 0, text,
                                       RSX_FP_HLSL_BUFFER_SIZE, NULL) <= 0)
             continue;
         const u32 len = (u32)strlen(text);
@@ -10205,12 +10206,13 @@ static void wd_other_targets(const uint8_t* const* ucode, const uint32_t* bytes,
         seen[s] = sk;
         const ShProg* p = s_shc_cap ? shc_slot(key, len)->prog : NULL;
         const FpbEnt* e = s_fpb_cap ? fpb_slot(key, len) : NULL;
-        WdJob* j = &s_wd_jobs[s_wd_n];
-        if (p) { j->p = p->p; j->len = p->len; }
-        else if (e && e->srclen) j->e = *e;
-        else continue;
-        j->nrt = nrt;
-        s_wd_n++;
+        if (!p && !(e && e->srclen)) continue;
+        for (u32 t = p ? 1u : 0u; t < (nrt == 1u ? 1u : 2u); t++) {
+            WdJob* j = &s_wd_jobs[s_wd_n++];
+            if (p) { j->p = p->p; j->len = p->len; }
+            else j->e = *e;
+            j->nrt = t ? nrt : 1u;
+        }
     }
     free(seen);
     free(text);
@@ -10243,12 +10245,12 @@ int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_
         s_wd_il[i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; s_wd_il[i].AlignedByteOffset = i * 16;
         s_wd_il[i].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
     }
-    /* The store's vertex programs (the precompile's, and those of play), then its pixel programs and those of the
-     * .prebuilt file whose source the store has not. */
+    /* The store's vertex programs (the precompile's, and those of play), then its pixel programs and the title's of the
+     * .prebuilt file whose source the store has not (all of the file when the title names none). */
     AcquireSRWLockShared(&s_shc_lock);
     AcquireSRWLockShared(&s_fpb_lock);
     s_wd_n = 0;
-    s_wd_jobs = (WdJob*)calloc((size_t)s_shp_n + (pixels ? s_fpb_n + n : 0) + 1, sizeof *s_wd_jobs);
+    s_wd_jobs = (WdJob*)calloc((size_t)s_shp_n + (pixels ? (n ? 2 * n : s_fpb_n) : 0) + 1, sizeof *s_wd_jobs);
     for (int kind = 1; s_wd_jobs && kind >= (pixels ? 0 : 1); kind--) {
         for (u32 i = 0; i < s_shp_n; i++) {
             if (shader_kind(s_shp_list[i]->p, s_shp_list[i]->len) != kind) continue;
@@ -10257,11 +10259,11 @@ int rsx_d3d12_warm_driver(int pixels, const uint8_t* const* ucode, const uint32_
         }
         if (kind == 1) s_wd_nvs = s_wd_n;
     }
-    for (u32 i = 0; s_wd_jobs && pixels && i < s_fpb_cap; i++)
+    for (u32 i = 0; s_wd_jobs && pixels && !n && i < s_fpb_cap; i++)
         if (s_fpb_map[i].srclen && !(s_shc_cap && shc_slot(s_fpb_map[i].key, s_fpb_map[i].srclen)->prog))
             s_wd_jobs[s_wd_n++].e = s_fpb_map[i];
     for (LONG i = 0; s_wd_jobs && i < s_wd_n; i++) s_wd_jobs[i].nrt = 1;
-    if (s_wd_jobs && pixels && n) wd_other_targets(ucode, bytes, ctrl, depth, n);
+    if (s_wd_jobs && pixels && n) wd_title_pixels(ucode, bytes, ctrl, depth, n);
     ReleaseSRWLockShared(&s_fpb_lock);
     ReleaseSRWLockShared(&s_shc_lock);
     if (!s_wd_jobs) { snprintf(why, why_len, "out of memory"); return -1; }
@@ -11423,6 +11425,22 @@ static int fpb_begin_file(void)
     }
     if (cc) ZSTD_freeCCtx(cc);
     return ok;
+}
+
+uint64_t rsx_d3d12_fragment_program_id(const uint8_t* ucode, uint32_t bytes)
+{
+    return rsx_fp_structural_hash(ucode, bytes, 1469598103934665603ull);
+}
+
+int rsx_d3d12_fragment_program_source(const uint8_t* ucode, uint32_t bytes, uint32_t ctrl, uint16_t depth,
+                                      uint64_t* key, uint32_t* len)
+{
+    static char text[RSX_FP_HLSL_BUFFER_SIZE];
+    const u32 c = ctrl & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT);
+    if (fp_dyn_text(ucode, bytes, c, depth, NULL, 0, 0, text, sizeof text, NULL) <= 0) return 0;
+    *len = (u32)strlen(text);
+    *key = shc_key(text, *len, "ps_5_0", shc_flags());
+    return 1;
 }
 
 int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint32_t* bytes, const uint32_t* ctrl,

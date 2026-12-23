@@ -145,11 +145,19 @@ int rsx_d3d12_prebuild_fragment_programs(const uint8_t* const* ucode, const uint
                                          void (*progress)(uint32_t done, uint32_t total),
                                          uint32_t stats[3], char* why, size_t why_len);
 
+/* A fragment program's identity: its instructions, not its inline constants, so it is the same in the title's files and
+ * as a draw has it. And its source in the shader cache as rsx_d3d12_prebuild_fragment_programs makes it (one thread at
+ * a time): 0 if it does not translate. No device needed. */
+uint64_t rsx_d3d12_fragment_program_id(const uint8_t* ucode, uint32_t bytes);
+int rsx_d3d12_fragment_program_source(const uint8_t* ucode, uint32_t bytes, uint32_t ctrl, uint16_t depth,
+                                      uint64_t* key, uint32_t* len);
+
 /* The driver's own cache filled ahead of play: a pipeline of each vertex program in the shader cache (after a
  * precompile), and with pixels of each pixel program there and in <shader cache>.dxil.prebuilt, made on `threads`
  * threads and let go. The driver then has them compiled when the game first draws with them. Those it has already take
  * no time. ucode, bytes, ctrl and depth: the title's n fragment programs, as rsx_d3d12_prebuild_fragment_programs has them,
- * to find those drawn with two colour targets, or with none, which the driver compiles apart (n 0: one for all).
+ * the ones of that file to make, and once more those drawn with two colour targets, or with none, which the driver
+ * compiles apart (n 0: all of the file, for one target).
  * progress(done, total) on this thread, 0 from it to stop there. stats: vertex programs, pixel programs (those of
  * two kinds twice), failed. Returns 0, 1 stopped, or -1 with why. Not with the game running; the process must end by itself, not be
  * killed, as the driver writes its cache until then. */

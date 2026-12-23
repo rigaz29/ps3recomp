@@ -340,6 +340,12 @@ static void sysutil_host_language(char* out, size_t n)
     };
     for (unsigned i = 0; i < sizeof w / sizeof w[0]; i++)
         if (w[i].prim == prim) { snprintf(out, n, "%s", w[i].code); break; }
+    /* Another language: its ISO 639 code, for one the title has been given (cellSysutil_add_language) */
+    if (!out[0]) {
+        char iso[9];
+        if (GetLocaleInfoA(MAKELCID(id, SORT_DEFAULT), LOCALE_SISO639LANGNAME, iso, sizeof iso) > 0 && strlen(iso) < n)
+            snprintf(out, n, "%s", iso);
+    }
     /* UK, Australia, New Zealand, Ireland, South Africa, India: the regions
      * that got the UK English release */
     if (prim == 0x09 && (sub == 0x02 || sub == 0x03 || sub == 0x05 || sub == 0x06 ||
@@ -372,6 +378,24 @@ static void sysutil_host_language(char* out, size_t n)
 #endif
 }
 
+/* Languages the title has been given beside its own (cellSysutil_add_language). */
+static struct { char code[8]; s32 id; } s_added_lang[8];
+static unsigned s_added_langs;
+
+void cellSysutil_add_language(const char* code, s32 id)
+{
+    if (!code || !*code || id < 0 || s_added_langs >= sizeof s_added_lang / sizeof s_added_lang[0]) return;
+    snprintf(s_added_lang[s_added_langs].code, sizeof s_added_lang[0].code, "%s", code);
+    s_added_lang[s_added_langs++].id = id;
+}
+
+static int sysutil_added_language(const char* code, s32* id)
+{
+    for (unsigned i = 0; i < s_added_langs; i++)
+        if (sysutil_ieq(code, s_added_lang[i].code)) { *id = s_added_lang[i].id; return 1; }
+    return 0;
+}
+
 /* The language a system.language value e means (auto or none: the host's), and where it came from in *from. */
 static s32 sysutil_language_of(const char* e, const char** from_out)
 {
@@ -394,6 +418,7 @@ static s32 sysutil_language_of(const char* e, const char** from_out)
         char* end = NULL;
         long n = strtol(e, &end, 10);
         if (end && *end == '\0' && n >= 0 && n <= CELL_SYSUTIL_LANG_TURKISH) { lang = (s32)n; from = "the setting"; }
+        else if (sysutil_added_language(e, &lang)) from = "the setting, added";
         else {
             unsigned i;
             for (i = 0; i < sizeof k / sizeof k[0]; i++)
@@ -404,7 +429,8 @@ static s32 sysutil_language_of(const char* e, const char** from_out)
     } else {
         char host[8];
         sysutil_host_language(host, sizeof host);
-        for (unsigned i = 0; host[0] && i < sizeof k / sizeof k[0]; i++)
+        if (host[0] && sysutil_added_language(host, &lang)) from = "host, added";
+        else for (unsigned i = 0; host[0] && i < sizeof k / sizeof k[0]; i++)
             if (sysutil_ieq(host, k[i].code)) { lang = k[i].id; from = "host"; break; }
     }
     if (from_out) *from_out = from;

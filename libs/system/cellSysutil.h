@@ -122,6 +122,9 @@ s32 cellSysutil_language(void);
 /* The language a system.language value means: a code ("de", "pt-br") or a number; auto, NULL or "" the host's.
  * For a port's own window before the title runs, where the setting can still change. */
 s32 cellSysutil_language_of(const char* value);
+/* A language the title has been given beside its own (a port's mod, a translation): system.language = code, or a host
+ * in that language, then gives the title id. It comes before the PS3's own of the same code. Before the title runs. */
+void cellSysutil_add_language(const char* code, s32 id);
 
 /* Internal HLE completion queue, delivered by the guest's next callback poll. */
 s32 cellSysutilQueueGuestCallback(u32 opd, u64 arg0, u64 arg1);

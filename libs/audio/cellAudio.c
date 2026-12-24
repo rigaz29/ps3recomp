@@ -1127,6 +1127,36 @@ static int audio_late_wait(UINT32 queued_frames, long long freq)
     return came && ms > room_ms / 2;
 }
 
+/* What the title's audio SPU work took in the 5 s now ending, for the [audio] line: how much of the time it ran, the
+ * CPU time its worker had, and its time for a block that came. It says whether late blocks are late because the work
+ * waits for a processor (ran much more than it had CPU) or because it is more than one does (both near 100%). The
+ * totals keep the heaviest 5 s. */
+static double s_load_worst, s_load_worst_block;
+static void audio_load(double secs, unsigned silent, char* out, size_t len, char* tot, size_t tot_len)
+{
+    extern void spurs_wid_load(u32 wid, unsigned long long* busy_ns, long long* cpu_ns, int* own);
+    static unsigned long long busy0;
+    static long long cpu0 = -1;
+    unsigned long long busy;
+    long long cpu;
+    int own;
+    out[0] = tot[0] = 0;
+    if (audio_spu_wid() < 0 || secs <= 0) return;
+    spurs_wid_load((u32)audio_spu_wid(), &busy, &cpu, &own);
+    const double ran = busy > busy0 ? (double)(busy - busy0) / 1e9 / secs : 0.0;
+    const double had = cpu >= 0 && cpu0 >= 0 ? (double)(cpu - cpu0) / 1e9 / secs : -1.0;
+    busy0 = busy;
+    cpu0 = cpu;
+    const double blocks = secs * CELL_AUDIO_SAMPLE_RATE / CELL_AUDIO_BLOCK_SAMPLES - silent;
+    const double block_ms = blocks > 1 ? ran * secs * 1000.0 / blocks : 0.0;
+    if (ran > s_load_worst) { s_load_worst = ran; s_load_worst_block = block_ms; }
+    char cp[24] = "not known";
+    if (had >= 0) snprintf(cp, sizeof cp, "%.0f%%", had * 100.0);
+    snprintf(out, len, "; its SPU work ran %.0f%% of the time (CPU %s), %.1f ms a block of 5.3%s", ran * 100.0, cp,
+             block_ms, own ? ", on a core of its own" : "");
+    snprintf(tot, tot_len, ", its SPU work at most %.0f%% of 5 s (%.1f ms a block)", s_load_worst * 100.0, s_load_worst_block);
+}
+
 /* The block due is late and the wait has not brought it: 1 with s_mix_buffer made without the title's ring, which
  * stays where it is; 0 for the ring's next block. The first block held is the last one backwards, fading out, so that
  * the sound does not stop at a step; the others are silent. */
@@ -1373,6 +1403,8 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             if (!g0) { g0 = now; gu0 = g_audio_underruns; }
             if (now - g0 >= 5000) {
                 const unsigned long long u = g_audio_underruns - gu0;
+                char load[160], load_tot[96];
+                audio_load((double)(now - g0) / 1000.0, s_gap_blocks, load, sizeof load, load_tot, sizeof load_tot);
                 if (s_gap_n || u || s_late_n) {
                     s_gap_tot += s_gap_n;
                     s_late_tot += s_late_n;
@@ -1383,14 +1415,14 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                     fprintf(stderr, "[audio] the last 5 s: %u gaps (%u blocks of silence), %llu underruns; at the gaps "
                                     "the audio's SPU work was running %u (the longest for %.1f ms), waiting for a "
                                     "worker %u, not asked for %u, not known %u; late blocks waited for %u (%u came, the "
-                                    "longest wait %.1f ms), the queue %.0f ms | since the start: %llu gaps (%llu "
+                                    "longest wait %.1f ms), the queue %.0f ms%s | since the start: %llu gaps (%llu "
                                     "blocks), %llu underruns, running %llu, waiting %llu, not asked %llu, late blocks "
-                                    "waited for %llu (%llu came)\n",
+                                    "waited for %llu (%llu came)%s\n",
                             s_gap_n, s_gap_blocks, u, s_gap_kind[0], s_gap_run_max_us / 1000.0, s_gap_kind[1],
                             s_gap_kind[2], s_gap_kind[3], s_late_n, s_late_came, s_late_max_ms,
-                            pace_ms + pace_extra * 1000.0 * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE,
+                            pace_ms + pace_extra * 1000.0 * CELL_AUDIO_BLOCK_SAMPLES / CELL_AUDIO_SAMPLE_RATE, load,
                             s_gap_tot, s_gap_tot_blocks, gu_tot, s_gap_tot_kind[0], s_gap_tot_kind[1],
-                            s_gap_tot_kind[2], s_late_tot, s_late_tot_came);
+                            s_gap_tot_kind[2], s_late_tot, s_late_tot_came, load_tot);
                 }
                 s_late_n = s_late_came = 0;
                 s_late_max_ms = 0;

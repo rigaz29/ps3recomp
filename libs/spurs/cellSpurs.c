@@ -2399,6 +2399,8 @@ static void spurs_lane_mmcss(struct SpursPmSlot* slot)
 }
 #endif
 
+static volatile LONG64 s_wid_busy_ns[SPURS_MAX_WID];   /* the time of each workload's ended runs (spurs_wid_load) */
+
 static DWORD WINAPI spurs_pm_worker(LPVOID p)
 {
     struct SpursPmSlot* slot = (struct SpursPmSlot*)p;
@@ -2437,7 +2439,8 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         const u64 ws_t0 = wid_slow_on() ? wid_prof_now_ns() : 0;
         if (now_i < PM_NOW_MAX) s_pm_now_wid[now_i] = (LONG)slot->wid;
         slot->long_said = 0;
-        slot->run_ns = wid_prof_now_ns();
+        const u64 busy_t0 = wid_prof_now_ns();
+        slot->run_ns = busy_t0;
         slot->run_ms = GetTickCount64();
         spu_run_policy_module(slot->fn, slot->image_id, slot->pm, slot->pm_size,
                               slot->data, slot->wid, slot->ea, slot->spu_num);
@@ -2453,6 +2456,7 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
             const u64 t = wid_prof_now_ns(), until = t + (t - ws_t0) * (u64)s_wid_slow[slot->wid] / 100;
             while (wid_prof_now_ns() < until) YieldProcessor();
         }
+        if (slot->wid < SPURS_MAX_WID) InterlockedAdd64(&s_wid_busy_ns[slot->wid], (LONG64)(wid_prof_now_ns() - busy_t0));
         if (now_i < PM_NOW_MAX) s_pm_now_wid[now_i] = -1;
         extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
         unsigned polls = g_spurs_pm_polls;
@@ -2926,6 +2930,7 @@ static int lane_core_pick(const ULONG* pool, ULONG npool, ULONG* own, ULONG* now
     return 1;
 }
 
+static int s_lane_core_on;   /* that worker has a core to itself now */
 static HANDLE lane_core_thread(void)
 {
     for (int i = 0; i < MAX_SPURS_INST; i++)
@@ -2985,10 +2990,35 @@ void spurs_lane_core_tick(unsigned long long late)
         fprintf(stderr, "[audio] the audio's SPU work shares its core again\n");
     }
     on = want;
+    s_lane_core_on = on;
 }
 #else
 void spurs_lane_core_tick(unsigned long long late) { (void)late; }
 #endif
+
+/* For the audio's log line: how long workload wid has run on the SPU workers since the start, the run under way
+ * included, and the CPU time the worker of its own (SPURS_LANE) had, -1 without one. The first far above the second:
+ * the worker was put aside for other threads. Both near the clock's: the work is more than a core does. *own: that
+ * worker has a core to itself (SPURS_LANE_CORE). Read without locks. */
+void spurs_wid_load(u32 wid, unsigned long long* busy_ns, long long* cpu_ns, int* own)
+{
+    *busy_ns = 0;
+    *cpu_ns = -1;
+    *own = 0;
+    if (wid >= SPURS_MAX_WID) return;
+    u32 running = 0;
+    int asked;
+    spurs_wid_now(wid, &running, &asked);
+    *busy_ns = (unsigned long long)InterlockedAdd64(&s_wid_busy_ns[wid], 0) + running * 1000ull;
+#ifdef _WIN32
+    const HANDLE t = lane_core_thread();
+    FILETIME made, ended, kern, user;
+    if (t && GetThreadTimes(t, &made, &ended, &kern, &user))
+        *cpu_ns = (long long)((((u64)kern.dwHighDateTime << 32 | kern.dwLowDateTime) +
+                               ((u64)user.dwHighDateTime << 32 | user.dwLowDateTime)) * 100u);
+    *own = s_lane_core_on;
+#endif
+}
 
 static void spurs_long_run_watch_start(void)
 {

@@ -1,6 +1,6 @@
 /* AUDIO_HOLD: a ring read dry, with a title that takes read index == its own write position for a full ring (God of
  * War: Ascension's does). Without a device or a thread. On Windows (from the root of the repository):
- *   clang -std=gnu17 -I include libs/audio/tests/test_audio_hold.c -lole32 -lavrt -o test_audio_hold.exe
+ *   clang -std=gnu17 -I include libs/audio/tests/test_audio_hold.c -lole32 -lavrt -luser32 -o test_audio_hold.exe
  */
 #ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
@@ -27,6 +27,8 @@ int sys_event_queue_push_by_id(uint32_t q, uint64_t s, uint64_t a, uint64_t b, u
 uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size) { (void)key; (void)size; return 0; }
 int spurs_wid_now(u32 wid, u32* us, int* asked) { (void)wid; *us = 0; *asked = 0; return 1; }
 void spurs_lane_core_tick(unsigned long long late) { (void)late; }
+int ps3_settings_bool(const char* s, const char* k, const char* e, int d) { (void)s; (void)k; (void)e; return d; }
+void spurs_wid_load(u32 wid, unsigned long long* busy, long long* cpu, int* own) { (void)wid; *busy = 0; *cpu = -1; *own = 0; }
 
 #define N 8
 #define BLOCK (CELL_AUDIO_BLOCK_SAMPLES * 8)

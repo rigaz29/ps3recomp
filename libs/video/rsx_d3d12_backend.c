@@ -23991,16 +23991,40 @@ static LONG rt_get(volatile LONG* v) { return InterlockedCompareExchange(v, 0, 0
  * into the main-memory surface the frame before is composited from: draws before
  * a copy sampled what it wrote, one frame of the wrong textures or of the scene
  * without its post-processing, 16 in a minute of the first cinematic (its
- * issue #15). ~3.6 copies a second there need it. RSX_COPY_TEX_BARRIER=0: off. */
-static int copy_tex_barrier_on(void)
+ * issue #15). ~3.6 copies a second there need it. RSX_COPY_TEX_BARRIER=0: off;
+ * 2: for every texture set, those no draw reads from guest memory included. */
+static int copy_tex_barrier(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("RSX_COPY_TEX_BARRIER"); v = !(e && atoi(e) == 0); }
+    if (v < 0) { const char* e = getenv("RSX_COPY_TEX_BARRIER"); v = e ? atoi(e) : 1; }
     return v;
+}
+
+/* Whether rf_prepass will read unit u of a record from guest memory, asked by
+ * the walk. Not a unit the program does not sample, nor a depth texture, nor
+ * one at a render target's offset: that is sampled from the target, whatever a
+ * copy writes to the memory behind it. God of War: Ascension's VRAM manager
+ * uses the memory of its 1280x720 targets for other things between passes, and
+ * a wait for those was a wait for the GPU's last batch, several times a frame
+ * (its issue #100). The table is the render thread's: only a target of this
+ * batch or the last counts, which the table does not give away before a draw
+ * reads it. One not made yet reads as guest memory: a wait too many. */
+static int rec_tex_from_guest(const D3D12DrawRecord* r, int u)
+{
+    if (u >= 4 && r->fp_addr && r->fp_snap && !(r->fp_units & (1u << u))) return 0;
+    if (dr_tex_depth_fmt(r, u)) return 0;
+    const u32 key = tex_rt_key(r->tex[u].raw, r->tex[u].off);
+    if (!key || !off_bit_get(s_ort_bits, key)) return 1;
+    for (int i = 0; i < MAX_OFF_RTS; i++) {   /* off_rt_find, without marking it sampled */
+        const OffRT* t = &s_d3d.off_rt[i];
+        if (t->res && t->off == key) return t->last + 1 < s_d3d.frame_count;
+    }
+    return 1;
 }
 static void d3d12_copy_write_observed(u32 ea, u32 bytes)
 {
-    if (!s_d3d.initialized || !bytes || !copy_tex_barrier_on() || !rf_ahead_on()) return;
+    const int rule = copy_tex_barrier();
+    if (!s_d3d.initialized || !bytes || !rule || !rf_ahead_on()) return;
     const u32 n = s_d3d.draw_count < MAX_DRAWS ? s_d3d.draw_count : MAX_DRAWS;
     const u32 from = s_rf.open ? s_rf.pre_done : 0u;   /* the render thread's: a stale one scans more */
     const u64 lo = ea, hi = (u64)ea + bytes;
@@ -24015,7 +24039,10 @@ static void d3d12_copy_write_observed(u32 ea, u32 bytes)
                                                   r->tex[u].mips ? r->tex[u].mips : 1u, 0);
             if (r->tex[u].cube) sz *= 6u;
             if (r->tex[u].depth > 1) sz *= r->tex[u].depth;
-            if (r->tex[u].off + sz > lo) { hit = r; hu = u; break; }
+            if (r->tex[u].off + sz <= lo) continue;
+            if (rule != 2 && !rec_tex_from_guest(r, u)) continue;
+            hit = r; hu = u;
+            break;
         }
     }
     if (!hit) return;

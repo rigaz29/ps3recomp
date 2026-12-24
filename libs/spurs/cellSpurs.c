@@ -2872,6 +2872,124 @@ int spurs_wid_now(u32 wid, u32* running_us, int* asked)
     return 0;
 }
 
+/* SPURS_LANE_CORE=1: while the audio's work on the SPUs runs late, the SPURS_LANE worker of a SPURS_BOOST_WID workload
+ * has a host core to itself, and the rest of the process stays off that core. Its priority already keeps other threads
+ * off its logical processor, but not off the core's other one, and two threads on a core each run at some 60%. On a CPU
+ * with the title's SPUs, PPU and renderer on every thread, God of War: Ascension's audio then has no time left in a
+ * fight (Ascension-R #83, 4 cores with 8 threads). It costs the others that core, some 6-8% of the frame rate there, so
+ * only from the third late block in 2 s until SPURS_LANE_CORE_HOLD seconds (120) have gone by without one.
+ * =2: from the start.
+ * Needs 4 cores or more, with two threads each; on other CPUs nothing changes. */
+#ifdef _WIN32
+#define LANE_CORE_SETS 256
+#define LANE_CORE_LATE_N    3
+#define LANE_CORE_LATE_MS   2000u
+/* The core to give: the last of the fastest class with two threads or more. Its CPU sets go to own[], the rest of the
+ * pool to rest[]. pool[]: the sets the process may use now (none: every one its affinity mask has). 0: no such core. */
+static int lane_core_pick(const ULONG* pool, ULONG npool, ULONG* own, ULONG* nown, ULONG* rest, ULONG* nrest)
+{
+    static struct { ULONG id; unsigned core, cls; } c[LANE_CORE_SETS];
+    static BYTE buf[LANE_CORE_SETS * 64];
+    ULONG len = 0;
+    unsigned n = 0, cores = 0;
+    DWORD_PTR mine = 0, sys = 0;
+    if (!GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)buf, sizeof buf, &len, GetCurrentProcess(), 0)) return 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &mine, &sys);
+    for (ULONG at = 0; at + sizeof(DWORD) <= len && n < LANE_CORE_SETS; ) {
+        const SYSTEM_CPU_SET_INFORMATION* e = (const SYSTEM_CPU_SET_INFORMATION*)(buf + at);
+        if (!e->Size) break;
+        at += e->Size;
+        if (e->Type != CpuSetInformation) continue;
+        int in = !npool;
+        for (ULONG i = 0; i < npool; i++) if (pool[i] == e->CpuSet.Id) in = 1;
+        if (mine && (e->CpuSet.Group || !((mine >> e->CpuSet.LogicalProcessorIndex) & 1))) in = 0;
+        if (!in) continue;
+        c[n].id = e->CpuSet.Id;
+        c[n].core = ((unsigned)e->CpuSet.Group << 8) | e->CpuSet.CoreIndex;
+        c[n].cls = e->CpuSet.EfficiencyClass;
+        n++;
+    }
+    int best = -1;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned first = 1, threads = 0;
+        for (unsigned k = 0; k < n; k++) if (c[k].core == c[i].core) { threads++; if (k < i) first = 0; }
+        if (!first) continue;
+        cores++;
+        if (threads >= 2 && (best < 0 || c[i].cls >= c[best].cls)) best = (int)i;
+    }
+    if (best < 0 || cores < 4) return 0;
+    *nown = *nrest = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (c[i].core == c[best].core) own[(*nown)++] = c[i].id;
+        else rest[(*nrest)++] = c[i].id;
+    }
+    return 1;
+}
+
+static HANDLE lane_core_thread(void)
+{
+    for (int i = 0; i < MAX_SPURS_INST; i++)
+        for (u32 k = 0; s_inst[i].ea && k < s_inst[i].nslots; k++)
+            if (s_inst[i].slots[k].lane && s_inst[i].slots[k].boosted) return s_inst[i].slots[k].thread;
+    return NULL;
+}
+
+/* From the audio's mixing thread at each block, with how many blocks have come late so far while that work ran. */
+void spurs_lane_core_tick(unsigned long long late)
+{
+    static int mode = -1, on;
+    static unsigned long long seen;
+    static ULONGLONG at[LANE_CORE_LATE_N], last;
+    static unsigned n_at;
+    static ULONG pool[LANE_CORE_SETS], npool;
+    static ULONGLONG hold_ms;
+    if (mode < 0) { const char* e = getenv("SPURS_LANE_CORE"); mode = e ? atoi(e) : 0;
+                    const char* h = getenv("SPURS_LANE_CORE_HOLD"); hold_ms = 1000ull * (h && atoi(h) > 0 ? atoi(h) : 120); }
+    if (mode <= 0) return;
+    if (late == seen && !on && mode == 1) return;
+    const ULONGLONG now = GetTickCount64();
+    int want = on;
+    if (late != seen) {
+        seen = late;
+        last = now;
+        at[n_at++ % LANE_CORE_LATE_N] = now;
+        if (n_at >= LANE_CORE_LATE_N && now - at[n_at % LANE_CORE_LATE_N] <= LANE_CORE_LATE_MS) want = 1;
+    }
+    if (mode == 2) want = 1;
+    else if (on && now - last >= hold_ms) want = 0;
+    if (want == on) return;
+    const HANDLE t = lane_core_thread();
+    if (!t) return;                               /* no worker of its own (yet) */
+    if (want) {
+        static ULONG own[LANE_CORE_SETS], rest[LANE_CORE_SETS];
+        ULONG nown, nrest;
+        npool = 0;
+        if (!GetProcessDefaultCpuSets(GetCurrentProcess(), pool, LANE_CORE_SETS, &npool)) npool = 0;
+        if (!lane_core_pick(pool, npool, own, &nown, rest, &nrest)) {
+            fprintf(stderr, "[audio] the audio's SPU work runs late; no core to give it (4 with two threads each are needed)\n");
+            mode = 0;
+            return;
+        }
+        if (!SetThreadSelectedCpuSets(t, own, nown) || !SetProcessDefaultCpuSets(GetCurrentProcess(), rest, nrest)) {
+            fprintf(stderr, "[audio] a core for the audio's SPU work: refused (%lu)\n", (unsigned long)GetLastError());
+            SetThreadSelectedCpuSets(t, NULL, 0);
+            mode = 0;
+            return;
+        }
+        fprintf(stderr, "[audio] the audio's SPU work has a core to itself (%lu of %lu threads)\n", (unsigned long)nown,
+                (unsigned long)(nown + nrest));
+    } else {
+        SetProcessDefaultCpuSets(GetCurrentProcess(), npool ? pool : NULL, npool);
+        SetThreadSelectedCpuSets(t, NULL, 0);
+        n_at = 0;
+        fprintf(stderr, "[audio] the audio's SPU work shares its core again\n");
+    }
+    on = want;
+}
+#else
+void spurs_lane_core_tick(unsigned long long late) { (void)late; }
+#endif
+
 static void spurs_long_run_watch_start(void)
 {
     static volatile LONG started;

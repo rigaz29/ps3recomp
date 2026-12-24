@@ -1371,6 +1371,11 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             }
         }
 
+        {   /* blocks late with the audio's SPU work running: SPURS_LANE_CORE */
+            extern void spurs_lane_core_tick(unsigned long long late);
+            spurs_lane_core_tick(s_gap_tot_kind[0] + s_gap_kind[0]);
+        }
+
         /* Notify event queues */
         audio_notify_event_queues();
     }

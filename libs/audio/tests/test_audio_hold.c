@@ -26,6 +26,7 @@ int sys_event_queue_push_by_id(uint32_t q, uint64_t s, uint64_t a, uint64_t b, u
 { (void)q; (void)s; (void)a; (void)b; (void)c; return 0; }
 uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size) { (void)key; (void)size; return 0; }
 int spurs_wid_now(u32 wid, u32* us, int* asked) { (void)wid; *us = 0; *asked = 0; return 1; }
+void spurs_lane_core_tick(unsigned long long late) { (void)late; }
 
 #define N 8
 #define BLOCK (CELL_AUDIO_BLOCK_SAMPLES * 8)

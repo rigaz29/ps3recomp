@@ -349,6 +349,7 @@ static u32 s_res_retire_frames;
 #define VPT_SEGS 8192u                      /* a batch's lit segments: 32 bytes each in its table */
 #define VPT_SEGB (VPT_SEGS * 32u)
 #define VPT_HALF (VPT_SEGB + (4u << 20))   /* then the records */
+#define VPT_LIT_MAX (160u << 20)           /* a vp_lit half grows to this */
 static struct {
     const char* hlsl;
     u32 stride, stride2, max_rec;           /* stride2: a second layout's, or 0 */
@@ -363,7 +364,10 @@ static struct {
     u8* tab_mapped;
     ID3D12CommandAllocator* alloc[FRAME_COUNT];
     ID3D12GraphicsCommandList* cl;
-    u32 lit_half;
+    u32 lit_half, lit_max;                  /* lit_max: as far as it grows; lit_half when VTX_LIT_MB sets it */
+    ID3D12Resource* lit_old;                /* the smaller one, until the fence reaches lit_old_at */
+    u64 lit_old_at;
+    u64 lit_over;                           /* bytes this batch asked for and did not get */
     u8* rec_tmp;                            /* a record copied out for the CPU's pass */
     /* this batch */
     u32 nseg, lit_used, rec_used;
@@ -17722,6 +17726,8 @@ static void zq_read(void)
       if (!t0) t0 = now;
       if (secs && now - t0 >= (ULONGLONG)secs * 1000ull) {
           t0 = now;
+          extern u32 cellGcm_zpass_left_out(void);
+          fprintf(stderr, "[zpass] meshes left out by their last counts: %u%c", cellGcm_zpass_left_out(), 10);
           fprintf(stderr, "[zpass] reports counted: %llu visible, %llu hidden; %llu left as the walker wrote them%c",
                   s_zq_stat[1], s_zq_stat[2], s_zq_stat[3], 10);
           memset(s_zq_stat, 0, sizeof s_zq_stat);
@@ -20708,7 +20714,8 @@ static int vr_class(const rsx_state* st)
  *    guest's bytes, read back after the batch, for the vertexes the segment's first batch names
  *    (a copy spans the batch's index range: the vertexes of culled triangles in it are lit only
  *    here, the SPU's arrays keep what they held); VTX_LIT_DRAW=1 draws the lit copies instead.
- * VTX_LIT_MB: the size of a vp_lit half (default 40). */
+ *  - A batch that finds its half full has the next one start with a larger buffer (vpass_grow).
+ * VTX_LIT_MB: the size of a vp_lit half, which then stays (default 40 to start with). */
 #define VPR_POOL 8192u                 /* more than a ring set's jobs in flight */
 typedef struct { volatile LONG seq; u32 key, n, applied, bytes, skin; volatile LONG done; u8 tag[16]; } vpr_head;
 static u8* s_vpr_pool;                 /* VPR_POOL slots: a head, then the record */
@@ -21034,7 +21041,8 @@ static int vpass_build(void)
     { const char* e = getenv("VTX_LIT_MB"); u32 mb = e ? (u32)atoi(e) : 40u;
       if (mb < 4) mb = 4;
       if (mb > 512) mb = 512;
-      s_vpass.lit_half = mb << 20; }
+      s_vpass.lit_half = mb << 20;
+      s_vpass.lit_max = e ? s_vpass.lit_half : VPT_LIT_MAX; }
     D3D12_HEAP_PROPERTIES hp = {0};
     D3D12_RESOURCE_DESC bd = {0};
     bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -21268,6 +21276,7 @@ static void vpass_segment(const rsx_state* st, VPRawSeg* sg, u32 dst, u8* base, 
     const u32 lhdr = (s_vpass.lit_used + 15u) & ~15u;
     const u32 need = total + 64u;
     if (s_vpass.nseg >= VPT_SEGS || (u64)lhdr + need > s_vpass.lit_half) {
+        s_vpass.lit_over += need;
         if (s_vs_on > 0) s_vs.lit_full++;
         if (!applied) vpass_cpu_copy(h, seq, base + dst, src, nv);
         return;
@@ -21372,9 +21381,57 @@ static void vpass_submit(u32 fi)
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, lists);
 }
 
+/* vp_lit was too small for the last batch: a larger one from here on, made between two batches.
+ * The GPU has yet to read the old one, which goes some batches later, by the fence. Not when the video memory left would not hold it: the draws go on as they did. */
+static void vpass_grow(void)
+{
+    if (s_vpass.lit_old && s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) >= s_vpass.lit_old_at) {
+        s_vpass.lit_old->lpVtbl->Release(s_vpass.lit_old);
+        s_vpass.lit_old = NULL;
+    }
+    const u64 over = s_vpass.lit_over;
+    s_vpass.lit_over = 0;
+    if (!over || s_vpass.state <= 0 || s_vpass.lit_old || s_vpass.lit_half >= s_vpass.lit_max) return;
+    u64 half = (s_vpass.lit_used + over) * 5u / 4u;
+    half = (half + (16u << 20) - 1u) & ~(u64)((16u << 20) - 1u);
+    if (half < s_vpass.lit_half + (16u << 20)) half = s_vpass.lit_half + (16u << 20);
+    if (half > s_vpass.lit_max) half = s_vpass.lit_max;
+    DXGI_QUERY_VIDEO_MEMORY_INFO vm = {0};
+    if (s_adapter3 &&
+        SUCCEEDED(s_adapter3->lpVtbl->QueryVideoMemoryInfo(s_adapter3, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm)) &&
+        vm.Budget && vm.CurrentUsage + 2u * half + (256ull << 20) > vm.Budget) {
+        fprintf(stderr, "[vtx-lit] vp_lit stays at 2 x %u MB: %llu of %llu MB of video memory in use%c",
+                s_vpass.lit_half >> 20, (unsigned long long)(vm.CurrentUsage >> 20), (unsigned long long)(vm.Budget >> 20), 10);
+        s_vpass.lit_max = s_vpass.lit_half;
+        return;
+    }
+    D3D12_HEAP_PROPERTIES hp = {0};
+    D3D12_RESOURCE_DESC bd = {0};
+    ID3D12Resource* lit = NULL;
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 2u * half; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const HRESULT hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+        D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void**)&lit);
+    if (FAILED(hr)) {
+        fprintf(stderr, "[vtx-lit] no vp_lit of 2 x %u MB (0x%08lX)%c", (u32)(half >> 20), hr, 10);
+        s_vpass.lit_max = s_vpass.lit_half;
+        return;
+    }
+    fprintf(stderr, "[vtx-lit] vp_lit full: 2 x %u MB now, %u before%c", (u32)(half >> 20), s_vpass.lit_half >> 20, 10);
+    s_vpass.lit_old = s_vpass.lit;
+    s_vpass.lit_old_at = s_d3d.fence_values[s_d3d.frame_index] + FRAME_COUNT;   /* its list is not executed yet */
+    s_vpass.lit = lit;
+    s_vpass.lit_half = (u32)half;
+}
+
 /* With the segments: a new batch (after the parity flip), or a batch let go. */
 static void vpass_reset(void)
 {
+    vpass_grow();
     s_cb_gen++;                 /* the constant slots: none of the last batch's to share */
     s_cb_next = 0;              /* and its half's slots taken from the first again */
     s_vpass.nseg = 0;
@@ -22344,7 +22401,10 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         }
         lhdr = (s_vpass.lit_used + 15u) & ~15u;
         const u32 need = data + k->nverts * k->stride + 64u;
-        if (s_vpass.nseg >= VPT_SEGS || (u64)lhdr + need > s_vpass.lit_half) return kept_no(KD_LIT_ROOM);
+        if (s_vpass.nseg >= VPT_SEGS || (u64)lhdr + need > s_vpass.lit_half) {
+            s_vpass.lit_over += need;      /* the ring may ask again: a little too much */
+            return kept_no(KD_LIT_ROOM);
+        }
         /* the pass copies the header and the other arrays, and lights from the resident bytes */
         u32* e = (u32*)(tab + (size_t)s_vpass.nseg * 32u);
         e[0] = (u32)hdr; e[1] = lhdr; e[2] = data; e[3] = k->nverts; e[4] = rec_off; e[5] = data; e[6] = rv;

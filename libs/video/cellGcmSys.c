@@ -408,6 +408,19 @@ typedef struct { u32 key, flip, vis, on, shape, zeros, blank; } ZxLast;
 static ZxLast s_zx[ZX_N];
 static ZxLast s_zx_seen[ZX_N];                   /* by the shape's low bits: key the mesh, vis the shape */
 static int s_zx_on;
+/* cellGcm_zpass_hidden: the counts by mesh, for the rule by the last counts alone. */
+#define ZO_N 16384u
+#define ZO_FLIPS 8u      /* a count is good for this long */
+#define ZO_RUN 3u        /* counts of 0 running, and flips since the first of them */
+#define ZO_CUT 8u        /* flips after a cut: the new view's counts are back by then */
+#define ZO_VIEW 4u       /* flips without a word of the view: nothing is left out */
+typedef struct { u32 key, flip, since, run; } ZoLast;
+static ZoLast s_zo[ZO_N];
+#define ZO_KEYS 4u       /* meshes that read one report */
+static u32 s_zo_key[ZP_N][ZO_KEYS], s_zo_nkey[ZP_N][ZO_KEYS], s_zo_nflip[ZP_N];
+static void gcm_zo_ask(u32 i);
+static u32 s_zo_view, s_zo_cut, s_zo_left_out;
+static int s_zo_on;
 /* cellGcm_zpass_watch: reports whose counts are kept by what they are of. */
 #define ZW_N 64u         /* reports on the way */
 #define ZW_KEYS 32u
@@ -562,6 +575,7 @@ static u32 gcm_zp_report(u32 value_ea, u32 ts_lo)
     s_zp_key[i] = s_zp_nkey[i] && s_flip_request_count - s_zp_nflip[i] <= 1u ? s_zp_nkey[i] : 0;
     s_zp_shape[i] = s_zp_nshape[i];
     s_zp_nkey[i] = 0;
+    if (s_zo_on) gcm_zo_ask(i);
     if (s_zw_order) {            /* the oldest order for this address is this one */
         int w = -1;
         for (u32 k = 0; k < ZW_N; k++)
@@ -665,6 +679,122 @@ int cellGcm_zpass_expect(u32 report_ea, u32 key, u32 shape)
     return hidden;
 }
 
+static ZoLast* gcm_zo_slot(u32 key, int add)
+{
+    const u32 h = key * 2654435761u >> 18, now = s_flip_request_count;
+    ZoLast* old = NULL;
+    for (u32 i = 0; i < ZX_PROBE; i++) {
+        ZoLast* e = &s_zo[(h + i) & (ZO_N - 1u)];
+        if (e->key == key) return e;
+        if (!e->key) { old = e; break; }
+        if (!old || now - e->flip > now - old->flip) old = e;
+    }
+    if (!add) return NULL;
+    old->key = key;
+    old->flip = now - 0x10000u;
+    old->run = 0;
+    return old;
+}
+
+/* A count of the mesh: 0, seen, or one that never came, which is taken for seen: the mesh may
+ * stand in several places, and the count lost may be the one of the place in view. */
+static void gcm_zo_count(u32 key, int seen)
+{
+    ZoLast* e = gcm_zo_slot(key, 1);
+    const u32 now = s_flip_request_count;
+    if (seen || now - e->flip > ZO_FLIPS) e->run = 0;
+    if (!seen && !e->run++) e->since = now;
+    e->flip = now;
+}
+
+/* key reads the report: with the others of the list. */
+static void gcm_zo_add(u32* list, u32 key)
+{
+    for (u32 k = 0; k < ZO_KEYS; k++) {
+        if (list[k] == key) return;
+        if (!list[k]) { list[k] = key; return; }
+    }
+    gcm_zo_count(key, 1);
+}
+
+static void gcm_zo_drop(u32* list)
+{
+    for (u32 k = 0; k < ZO_KEYS && list[k]; k++) {
+        gcm_zo_count(list[k], 1);
+        list[k] = 0;
+    }
+}
+
+/* The walker is at a GET_REPORT: whoever still waits for the address's last count gets none, and
+ * the early readers go with this one. */
+static void gcm_zo_ask(u32 i)
+{
+    gcm_zo_drop(s_zo_key[i]);
+    if (!s_zo_nkey[i][0]) return;
+    if (s_flip_request_count - s_zo_nflip[i] > 1u) {
+        gcm_zo_drop(s_zo_nkey[i]);
+        return;
+    }
+    memcpy(s_zo_key[i], s_zo_nkey[i], sizeof s_zo_key[i]);
+    memset(s_zo_nkey[i], 0, sizeof s_zo_nkey[i]);
+}
+
+/* The view the coming frame is drawn from, once a frame at least: cut when it is not where the
+ * last one was, nor near it. */
+void cellGcm_zpass_view(int cut)
+{
+    ZP_LOCK();
+    s_zo_on = 1;
+    s_zo_view = s_flip_request_count;
+    if (cut) s_zo_cut = s_zo_view;
+    ZP_UNLOCK();
+}
+
+/* How often cellGcm_zpass_hidden left something out since the last call. */
+u32 cellGcm_zpass_left_out(void)
+{
+    ZP_LOCK();
+    const u32 n = s_zo_left_out;
+    s_zo_left_out = 0;
+    ZP_UNLOCK();
+    return n;
+}
+
+/* As cellGcm_zpass_expect, for a mesh that has no other copy: a report whose count is still out
+ * reads 0 when the mesh's last counts were all 0. What comes into view is drawn a frame or two
+ * late then, so it holds only while the view moves on from frame to frame (cellGcm_zpass_view),
+ * and not for ZO_CUT flips after a cut. A mesh drawn in several places has one key: it is left
+ * out when none of them is seen. Returns 1 when the report was made to read 0. */
+int cellGcm_zpass_hidden(u32 report_ea, u32 key)
+{
+    int hidden = 0;
+    const u32 ea = report_ea + 8u;
+    if (!key || !s_zo_on) return 0;
+    ZP_LOCK();
+    const u32 now = s_flip_request_count, i = (u32)(gcm_zp_slot(ea, 1) - s_zp_seq), word = vm_read32(ea);
+    const int early = word == 0xFFFFFFFFu;
+    if (early) {
+        if (now - s_zo_nflip[i] > 1u) gcm_zo_drop(s_zo_nkey[i]);
+        gcm_zo_add(s_zo_nkey[i], key);
+        s_zo_nflip[i] = now;
+    } else if (word == 0xFFFFu && vm_read32(ea - 4u) == s_zp_tslo[i]) {
+        gcm_zo_add(s_zo_key[i], key);
+    } else {                     /* the count is there, or the word is the title's own */
+        gcm_zo_count(key, word != 0);
+        key = 0;
+    }
+    const ZoLast* e = key ? gcm_zo_slot(key, 0) : NULL;
+    if (e && e->run >= ZO_RUN && now - e->since >= ZO_RUN && now - e->flip <= ZO_FLIPS &&
+        now - s_zo_view <= ZO_VIEW && now - s_zo_cut > ZO_CUT) {
+        vm_write32(ea, 0u);
+        if (early) vm_write32(ea + 4u, 0u);
+        s_zo_left_out++;
+        hidden = 1;
+    }
+    ZP_UNLOCK();
+    return hidden;
+}
+
 void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
 {
     ZP_LOCK();
@@ -702,6 +832,13 @@ void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
         }
         e->on = count != 0;
         s_zp_key[s - s_zp_seq] = 0;
+    }
+    if (s_zo_on && current) {
+        u32* list = s_zo_key[s - s_zp_seq];
+        for (u32 k = 0; k < ZO_KEYS && list[k]; k++) {
+            gcm_zo_count(list[k], count != 0);
+            list[k] = 0;
+        }
     }
     /* The walker wrote the time stamp (its low word just before the value)
      * and "visible"; anything else there is the title's own. */

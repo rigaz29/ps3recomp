@@ -31,6 +31,8 @@ extern void vm_write32(uint64_t addr, uint32_t v);
 extern uint32_t vm_read32(uint64_t addr);
 extern int cellGcm_zpass_expect(uint32_t report_ea, uint32_t key, uint32_t shape);
 extern void cellGcm_zpass_watch(uint32_t report_ea, uint32_t key);
+extern void cellGcm_zpass_view(int cut);
+extern int cellGcm_zpass_hidden(uint32_t report_ea, uint32_t key);
 extern int cellGcm_zpass_watched(uint32_t key, uint32_t* count);
 extern void cellGcm_zpass_result(uint32_t value_ea, uint32_t count, uint32_t seq);
 extern void (*cellGcm_zpass_observer)(int op, uint32_t a, uint32_t b);
@@ -89,6 +91,7 @@ static int g_fail;
 #define KEY_SEEN   0x1000u
 #define KEY_COPY   0x2000u
 #define SHAPE      0x77u
+#define KEY_HIDDEN 0x900000u
 
 static uint32_t g_ctrl, g_cdata, g_seq_seen, g_seq_copy;
 static void on_zpass(int op, uint32_t a, uint32_t b)
@@ -193,6 +196,62 @@ static void test_expect(void)
     cellGcm_zpass_observer = NULL;
 }
 
+/* cellGcm_zpass_hidden: left out while the last counts were 0 and the view goes on. */
+static int hidden_round(int flips, uint32_t count, int cut)
+{
+    const uint32_t a = IO_ADDR + ZP_COPY;
+    int h = 0;
+    for (int i = 0; i < flips; i++) {
+        (void)cellGcmSetPrepareFlip(NULL, 0);
+        cellGcm_zpass_view(cut);
+        ask();
+        h = cellGcm_zpass_hidden(a, KEY_HIDDEN);
+        cellGcm_zpass_result(a + 8, count, g_seq_copy);
+    }
+    return h;
+}
+static void test_hidden(void)
+{
+    const uint32_t a = IO_ADDR + ZP_COPY;
+    cellGcm_zpass_observer = on_zpass;
+    ask();
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 0, "hidden: nothing before there is a view");
+    CHECK(hidden_round(20, 50u, 0) == 0, "hidden: what is seen is drawn");
+    CHECK(hidden_round(3, 0u, 0) == 0, "hidden: a few counts of 0 are not enough");
+    CHECK(hidden_round(6, 0u, 0) == 1, "hidden: left out by its last counts");
+    ask();
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 1 && gr32(a + 8) == 0u, "hidden: the report reads 0");
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x40u) == 0, "hidden: another mesh is not");
+    cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
+    CHECK(hidden_round(1, 9u, 0) == 1 && hidden_round(1, 9u, 0) == 0, "hidden: drawn again once a count says so");
+    CHECK(hidden_round(20, 0u, 0) == 1, "hidden: and left out again");
+    CHECK(hidden_round(1, 0u, 1) == 0 && hidden_round(8, 0u, 0) == 0, "hidden: not after a cut");
+    CHECK(hidden_round(1, 0u, 0) == 1, "hidden: until the counts are of the new view");
+    for (int i = 0; i < 5; i++) {                        /* a cinematic: counts, but no word of the view */
+        (void)cellGcmSetPrepareFlip(NULL, 0);
+        ask();
+        (void)cellGcm_zpass_hidden(a, KEY_HIDDEN);
+        cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
+    }
+    ask();
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 0, "hidden: nothing without a view");
+    (void)hidden_round(12, 0u, 0);
+    ask();                                               /* in two places, and one's count never comes */
+    (void)cellGcm_zpass_hidden(a, KEY_HIDDEN);
+    ask();
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 0, "hidden: a count that is lost may have been of what is seen");
+    cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
+    ask();                                               /* two meshes, one report */
+    (void)cellGcm_zpass_hidden(a, KEY_HIDDEN);
+    (void)cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x40u);
+    cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
+    CHECK(hidden_round(12, 0u, 0) == 1, "hidden: and left out again after that");
+    mark(ZP_COPY);
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 1 && gr32(a + 8) == 0u && gr32(a + 12) == 0u,
+          "hidden: an early reader gets 0 in both words");
+    cellGcm_zpass_observer = NULL;
+}
+
 /* cellGcm_zpass_watch: the title reads a count itself, and gets the last one of the same thing. */
 static void test_watch(void)
 {
@@ -285,6 +344,7 @@ int main(void)
     g_cdata = cdata;
     test_expect();
     test_watch();
+    test_hidden();
 
     printf("[gcm_reports] %s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     free(vm_base);

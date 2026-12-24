@@ -30,6 +30,8 @@ extern void cellGcm_rsx_process_fifo(void);
 extern void vm_write32(uint64_t addr, uint32_t v);
 extern uint32_t vm_read32(uint64_t addr);
 extern int cellGcm_zpass_expect(uint32_t report_ea, uint32_t key, uint32_t shape);
+extern void cellGcm_zpass_watch(uint32_t report_ea, uint32_t key);
+extern int cellGcm_zpass_watched(uint32_t key, uint32_t* count);
 extern void cellGcm_zpass_result(uint32_t value_ea, uint32_t count, uint32_t seq);
 extern void (*cellGcm_zpass_observer)(int op, uint32_t a, uint32_t b);
 extern uint32_t ppu_vm_size;
@@ -146,6 +148,73 @@ static void test_expect(void)
     CHECK(cellGcm_zpass_expect(seen, KEY_SEEN, SHAPE) == 0 && gr32(seen + 8) == 0xFFFFu,
           "zpass: the seen copy stays visible");
     CHECK(cellGcm_zpass_expect(copy, KEY_COPY, SHAPE + 1u) == 0, "zpass: another shape at the address starts anew");
+
+    /* parts with no other of their shape: next to the copy, next to the seen one, and far from both */
+    const uint32_t part[3] = { KEY_COPY + 0x100u, KEY_SEEN - 0x100u, KEY_COPY + 0x100000u };
+    int out[3] = { 0, 0, 0 };
+    for (int i = 0; i < 100; i++) {
+        ask();                                           /* the pair stays known */
+        (void)cellGcm_zpass_expect(seen, KEY_SEEN, SHAPE);
+        (void)cellGcm_zpass_expect(copy, KEY_COPY, SHAPE);
+        cellGcm_zpass_result(seen + 8, 100u, g_seq_seen);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+        for (int k = 0; k < 3; k++) {
+            ask();
+            out[k] = cellGcm_zpass_expect(copy, part[k], 0x100u + (uint32_t)k);
+            cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+        }
+    }
+    CHECK(out[0] == 1, "zpass: a part among the copy's is left out with it");
+    CHECK(out[1] == 0 && out[2] == 0, "zpass: a part near the seen one, or far away, is not (%d, %d)", out[1], out[2]);
+    for (int i = 0; i < 2; i++) {
+        ask();
+        (void)cellGcm_zpass_expect(copy, part[0], 0x100u);
+        cellGcm_zpass_result(copy + 8, 50u, g_seq_copy);
+    }
+    ask();
+    CHECK(cellGcm_zpass_expect(copy, part[0], 0x100u) == 0, "zpass: once seen it is drawn again");
+    int again = 0;
+    for (int i = 0; i < 40; i++) {                       /* and seen once is not seen for good */
+        ask();
+        (void)cellGcm_zpass_expect(seen, KEY_SEEN, SHAPE);
+        (void)cellGcm_zpass_expect(copy, KEY_COPY, SHAPE);
+        cellGcm_zpass_result(seen + 8, 100u, g_seq_seen);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+        ask();
+        again = cellGcm_zpass_expect(copy, part[0], 0x100u);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+    }
+    CHECK(again == 0, "zpass: not before a few frames have passed");
+    (void)cellGcmSetDisplayBuffer(0, 0, 1280 * 4, 1280, 720);
+    for (int i = 0; i < 3; i++) (void)cellGcmSetPrepareFlip(NULL, 0);
+    ask();
+    again = cellGcm_zpass_expect(copy, part[0], 0x100u);
+    CHECK(again == 1, "zpass: seen no more, it goes with the copy again");
+    cellGcm_zpass_observer = NULL;
+}
+
+/* cellGcm_zpass_watch: the title reads a count itself, and gets the last one of the same thing. */
+static void test_watch(void)
+{
+    const uint32_t a = IO_ADDR + ZP_SEEN;
+    uint32_t n = 7;
+    cellGcm_zpass_observer = on_zpass;
+    CHECK(cellGcm_zpass_watched(5u, &n) == 0 && n == 7u, "watch: nothing before the first count");
+    cellGcm_zpass_watch(a, 5u);
+    CHECK(cellGcm_zpass_watched(5u, &n) == 0, "watch: an order is no count");
+    ask();
+    const uint32_t first = g_seq_seen;
+    cellGcm_zpass_watch(a, 6u);                          /* the place goes to another before the count is in */
+    ask();
+    cellGcm_zpass_result(a + 8, 40u, first);
+    CHECK(cellGcm_zpass_watched(5u, &n) == 1 && n == 40u, "watch: a late count goes to its own (%u)", n);
+    CHECK(cellGcm_zpass_watched(6u, &n) == 0, "watch: and not to the other");
+    cellGcm_zpass_result(a + 8, 0u, g_seq_seen);
+    CHECK(cellGcm_zpass_watched(6u, &n) == 1 && n == 0u, "watch: a count of 0 is a count");
+    ask();                                               /* not ordered */
+    cellGcm_zpass_result(a + 8, 9u, g_seq_seen);
+    CHECK(cellGcm_zpass_watched(6u, &n) == 1 && n == 0u && cellGcm_zpass_watched(5u, &n) == 1 && n == 40u,
+          "watch: a report nobody ordered changes nothing");
     cellGcm_zpass_observer = NULL;
 }
 
@@ -215,6 +284,7 @@ int main(void)
     g_ctrl = ctrl;
     g_cdata = cdata;
     test_expect();
+    test_watch();
 
     printf("[gcm_reports] %s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);
     free(vm_base);

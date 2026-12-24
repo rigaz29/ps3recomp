@@ -399,11 +399,21 @@ static u32 s_zp_nkey[ZP_N], s_zp_nshape[ZP_N], s_zp_nflip[ZP_N];   /* the same f
 #define ZX_PROBE 16u
 #define ZX_FLIPS 8u      /* a count is good for this long: 31 ms are 4 flips at 120 a second */
 #define ZX_LAYER 30u
-/* The flips of the last count and of the last one seen; the last not 0; how often 0 while another copy was seen. */
-typedef struct { u32 key, flip, vis, on, shape, zeros; } ZxLast;
+#define ZX_BLANK 32u     /* a power of 2 */
+#define ZX_GONE 600u     /* flips without a count: not drawn any more */
+#define ZX_NEAR 0x10000u /* the vertex streams of one model lie this close together */
+/* The flips of the last count and of the last one seen; the last not 0; how often 0 while another copy was seen, and
+ * how often 0 since it was seen. */
+typedef struct { u32 key, flip, vis, on, shape, zeros, blank; } ZxLast;
 static ZxLast s_zx[ZX_N];
 static ZxLast s_zx_seen[ZX_N];                   /* by the shape's low bits: key the mesh, vis the shape */
 static int s_zx_on;
+/* cellGcm_zpass_watch: reports whose counts are kept by what they are of. */
+#define ZW_N 64u         /* reports on the way */
+#define ZW_KEYS 32u
+static struct { u32 ea, key, seq, order; } s_zw[ZW_N];
+static struct { u32 key, count, flip; int has; } s_zw_last[ZW_KEYS];
+static u32 s_zw_order;
 /* The walker writes a report (its number, then the guest's words) while the
  * D3D12 backend's render thread (RSX_RENDER_THREAD) may be handing a count
  * back: a count checked against the old report and written after the new
@@ -493,6 +503,54 @@ static u32* gcm_zp_slot(u32 value_ea, int add)
     s_zp_ea[k] = value_ea;   /* a full probe run reuses its first slot */
     return &s_zp_seq[k];
 }
+/* The last count of <key>; its slot, a new one when asked for. */
+static int gcm_zw_last(u32 key, int add)
+{
+    u32 old = 0;
+    for (u32 i = 0; i < ZW_KEYS; i++) {
+        if (s_zw_last[i].key == key) return (int)i;
+        if (!s_zw_last[i].key) { old = i; break; }
+        if (s_flip_request_count - s_zw_last[i].flip > s_flip_request_count - s_zw_last[old].flip) old = i;
+    }
+    if (!add) return -1;
+    s_zw_last[old].key = key;
+    s_zw_last[old].count = 0;
+    s_zw_last[old].has = 0;
+    s_zw_last[old].flip = s_flip_request_count;
+    return (int)old;
+}
+
+/* The title orders a report at this address whose count it will read itself, two frames
+ * on, and by then the place may hold no count or, with its frames ahead of the RSX,
+ * another object's. The count is kept by <key> (not 0) when it comes, however late, for
+ * cellGcm_zpass_watched. Called before the walker has reached the GET_REPORT. */
+void cellGcm_zpass_watch(u32 report_ea, u32 key)
+{
+    if (!key) return;
+    ZP_LOCK();
+    u32 at = 0;
+    for (u32 i = 0; i < ZW_N; i++) {
+        if (!s_zw[i].key) { at = i; break; }
+        if (s_zw_order - s_zw[i].order > s_zw_order - s_zw[at].order) at = i;
+    }
+    s_zw[at].ea = report_ea + 8u;
+    s_zw[at].key = key;
+    s_zw[at].seq = 0;
+    s_zw[at].order = ++s_zw_order;
+    (void)gcm_zw_last(key, 1);
+    ZP_UNLOCK();
+}
+
+/* The last count that came for <key>: 1 and the count, or 0 when none has. */
+int cellGcm_zpass_watched(u32 key, u32* count)
+{
+    ZP_LOCK();
+    const int i = key ? gcm_zw_last(key, 0) : -1, has = i >= 0 && s_zw_last[i].has;
+    if (has) *count = s_zw_last[i].count;
+    ZP_UNLOCK();
+    return has;
+}
+
 /* A ZPASS report reached by the walker, written with this time stamp: its number. */
 static u32 gcm_zp_report(u32 value_ea, u32 ts_lo)
 {
@@ -504,6 +562,13 @@ static u32 gcm_zp_report(u32 value_ea, u32 ts_lo)
     s_zp_key[i] = s_zp_nkey[i] && s_flip_request_count - s_zp_nflip[i] <= 1u ? s_zp_nkey[i] : 0;
     s_zp_shape[i] = s_zp_nshape[i];
     s_zp_nkey[i] = 0;
+    if (s_zw_order) {            /* the oldest order for this address is this one */
+        int w = -1;
+        for (u32 k = 0; k < ZW_N; k++)
+            if (s_zw[k].key && !s_zw[k].seq && s_zw[k].ea == value_ea &&
+                (w < 0 || s_zw_order - s_zw[k].order > s_zw_order - s_zw[w].order)) w = (int)k;
+        if (w >= 0) s_zw[w].seq = seq;
+    }
     return seq;
 }
 
@@ -520,8 +585,28 @@ static ZxLast* gcm_zx_slot(u32 key, int add)
     if (!add) return NULL;
     old->key = key;
     old->flip = old->vis = now - 0x10000u;
-    old->on = old->shape = old->zeros = 0;
+    old->on = old->shape = old->zeros = old->blank = 0;
     return old;
+}
+
+/* A mesh not seen for a while, and no other of its shape: is it a part of a copy to be left
+ * out? The parts' vertex streams (the keys) lie one after another, so it goes with the
+ * nearest mesh that is known, as the copy or as seen. */
+static int gcm_zx_in_layer(const ZxLast* e)
+{
+    u32 layer = ZX_NEAR, seen = 0xFFFFFFFFu;
+    const u32 now = s_flip_request_count;
+    for (u32 i = 0; i < ZX_N; i++) {
+        const ZxLast* o = &s_zx[i];
+        if (!o->key || o == e || now - o->flip > ZX_GONE) continue;
+        const u32 d = o->key > e->key ? o->key - e->key : e->key - o->key;
+        if (o->zeros >= ZX_LAYER) {
+            if (d < layer) layer = d;
+        } else if (now - o->vis < 0x8000u && o->blank < ZX_BLANK && d < seen) {
+            seen = d;
+        }
+    }
+    return layer < ZX_NEAR && layer < seen;
 }
 
 /* An SPU job is about to read a report for a mesh it draws (key; shape the same for
@@ -540,6 +625,12 @@ static ZxLast* gcm_zx_slot(u32 key, int add)
  * A mesh with ZX_LAYER counts of 0 while another copy was seen is known as the copy to
  * be left out, and is left out until it is seen itself. The rule above lets it
  * through for some frames after each cut, before the other copy's counts are back.
+ *
+ * Not every part of a copy has its other: God of War: Ascension's Kratos has three whose
+ * vertex data differs between the two, and eyes that are not skinned. One not seen in its
+ * last ZX_BLANK counts (asked again at twice that, and so on: most such meshes are only
+ * behind something) that lies among the parts of a known copy is a part of it, until it is
+ * seen (gcm_zx_in_layer).
  * Returns 1 when the report was made to read 0. */
 int cellGcm_zpass_expect(u32 report_ea, u32 key, u32 shape)
 {
@@ -579,23 +670,35 @@ void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
     ZP_LOCK();
     const u32* s = gcm_zp_slot(value_ea, 0);
     const int current = s && *s == seq;
+    if (s_zw_order)
+        for (u32 k = 0; k < ZW_N; k++)
+            if (s_zw[k].key && s_zw[k].seq == seq) {
+                const int i = gcm_zw_last(s_zw[k].key, 1);
+                s_zw_last[i].count = count;
+                s_zw_last[i].flip = s_flip_request_count;
+                s_zw_last[i].has = 1;
+                s_zw[k].key = 0;
+                break;
+            }
     if (s_zx_on && current && s_zp_key[s - s_zp_seq]) {
         ZxLast* e = gcm_zx_slot(s_zp_key[s - s_zp_seq], 1);
         const u32 shape = s_zp_shape[s - s_zp_seq];
         ZxLast* o = &s_zx_seen[shape & (ZX_N - 1u)];
         if (e->shape != shape) {   /* another mesh at this address now */
             e->shape = shape;
-            e->on = e->zeros = 0;
+            e->on = e->zeros = e->blank = 0;
         }
         e->flip = s_flip_request_count;
         if (count && e->on) {      /* twice running: a lone one among 0s is noise, and would show the copy for 3 frames */
             e->vis = e->flip;
-            e->zeros = 0;
+            e->zeros = e->blank = 0;
             o->key = e->key;
             o->vis = shape;
             o->flip = e->flip;
         } else if (!count && e->zeros < ZX_LAYER && o->vis == shape && o->key != e->key && e->flip - o->flip <= ZX_FLIPS) {
             e->zeros++;
+        } else if (!count && e->zeros < ZX_LAYER && ++e->blank >= ZX_BLANK && !(e->blank & (e->blank - 1u)) && gcm_zx_in_layer(e)) {
+            e->zeros = ZX_LAYER;
         }
         e->on = count != 0;
         s_zp_key[s - s_zp_seq] = 0;

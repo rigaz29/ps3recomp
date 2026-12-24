@@ -221,10 +221,12 @@ static void test_hidden(void)
     CHECK(hidden_round(6, 0u, 0) == 1, "hidden: left out by its last counts");
     ask();
     CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 1 && gr32(a + 8) == 0u, "hidden: the report reads 0");
-    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x40u) == 0, "hidden: another mesh is not");
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x40u) == 0 && gr32(a + 8) == 0xFFFFu,
+          "hidden: another mesh is not, nor does it read the 0 made for the first");
     cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
     CHECK(hidden_round(1, 9u, 0) == 1 && hidden_round(1, 9u, 0) == 0, "hidden: drawn again once a count says so");
-    CHECK(hidden_round(20, 0u, 0) == 1, "hidden: and left out again");
+    CHECK(hidden_round(200, 0u, 0) == 0, "hidden: seen when left out, so it is left alone for a while");
+    CHECK(hidden_round(100, 0u, 0) == 1, "hidden: and left out again");
     CHECK(hidden_round(1, 0u, 1) == 0 && hidden_round(8, 0u, 0) == 0, "hidden: not after a cut");
     CHECK(hidden_round(1, 0u, 0) == 1, "hidden: until the counts are of the new view");
     for (int i = 0; i < 5; i++) {                        /* a cinematic: counts, but no word of the view */
@@ -245,10 +247,13 @@ static void test_hidden(void)
     (void)cellGcm_zpass_hidden(a, KEY_HIDDEN);
     (void)cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x40u);
     cellGcm_zpass_result(a + 8, 0u, g_seq_copy);
-    CHECK(hidden_round(12, 0u, 0) == 1, "hidden: and left out again after that");
+    CHECK(hidden_round(400, 0u, 0) == 0, "hidden: the second time for twice as long");
+    CHECK(hidden_round(200, 0u, 0) == 1, "hidden: and left out again after that");
     mark(ZP_COPY);
     CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN) == 1 && gr32(a + 8) == 0u && gr32(a + 12) == 0u,
           "hidden: an early reader gets 0 in both words");
+    CHECK(cellGcm_zpass_hidden(a, KEY_HIDDEN + 0x80u) == 0 && gr32(a + 8) == 0xFFFFFFFFu && gr32(a + 12) != 0u,
+          "hidden: and the next one the title's marks");
     cellGcm_zpass_observer = NULL;
 }
 

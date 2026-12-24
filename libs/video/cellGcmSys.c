@@ -413,14 +413,16 @@ static int s_zx_on;
 #define ZO_FLIPS 8u      /* a count is good for this long */
 #define ZO_RUN 3u        /* counts of 0 running, and flips since the first of them */
 #define ZO_CUT 8u        /* flips after a cut: the new view's counts are back by then */
+#define ZO_HOLD 256u     /* flips a mesh is left alone that was seen when left out; twice as long each time */
 #define ZO_VIEW 4u       /* flips without a word of the view: nothing is left out */
-typedef struct { u32 key, flip, since, run; } ZoLast;
+typedef struct { u32 key, flip, since, run, out, hold, until; } ZoLast;
 static ZoLast s_zo[ZO_N];
 #define ZO_KEYS 4u       /* meshes that read one report */
 static u32 s_zo_key[ZP_N][ZO_KEYS], s_zo_nkey[ZP_N][ZO_KEYS], s_zo_nflip[ZP_N];
 static void gcm_zo_ask(u32 i);
 static u32 s_zo_view, s_zo_cut, s_zo_left_out;
 static int s_zo_on;
+static u32 s_zo_wrote[ZP_N], s_zo_word[ZP_N], s_zo_mark[ZP_N];   /* a report made to read 0: its number, and its words before */
 /* cellGcm_zpass_watch: reports whose counts are kept by what they are of. */
 #define ZW_N 64u         /* reports on the way */
 #define ZW_KEYS 32u
@@ -692,7 +694,8 @@ static ZoLast* gcm_zo_slot(u32 key, int add)
     if (!add) return NULL;
     old->key = key;
     old->flip = now - 0x10000u;
-    old->run = 0;
+    old->run = old->out = old->hold = 0;
+    old->until = now;
     return old;
 }
 
@@ -702,7 +705,11 @@ static void gcm_zo_count(u32 key, int seen)
 {
     ZoLast* e = gcm_zo_slot(key, 1);
     const u32 now = s_flip_request_count;
-    if (seen || now - e->flip > ZO_FLIPS) e->run = 0;
+    if (seen && e->out) {
+        e->hold = !e->hold ? ZO_HOLD : e->hold < 16u * ZO_HOLD ? 2u * e->hold : e->hold;
+        e->until = now + e->hold;
+    }
+    if (seen || now - e->flip > ZO_FLIPS) e->run = e->out = 0;
     if (!seen && !e->run++) e->since = now;
     e->flip = now;
 }
@@ -764,7 +771,13 @@ u32 cellGcm_zpass_left_out(void)
  * reads 0 when the mesh's last counts were all 0. What comes into view is drawn a frame or two
  * late then, so it holds only while the view moves on from frame to frame (cellGcm_zpass_view),
  * and not for ZO_CUT flips after a cut. A mesh drawn in several places has one key: it is left
- * out when none of them is seen. Returns 1 when the report was made to read 0. */
+ * out when none of them is seen.
+ *
+ * What is left out is not in the depth its own shape is counted against, nor in front of what is
+ * behind it: some shapes count 0 while the mesh is drawn and not 0 once it is not, and the mesh
+ * came and went. A mesh seen again after it was left out is drawn for ZO_HOLD flips, twice as long
+ * the next time. And the 0 written here is no count: a second mesh that reads the report is
+ * judged by its own. Returns 1 when the report was made to read 0. */
 int cellGcm_zpass_hidden(u32 report_ea, u32 key)
 {
     int hidden = 0;
@@ -772,24 +785,35 @@ int cellGcm_zpass_hidden(u32 report_ea, u32 key)
     if (!key || !s_zo_on) return 0;
     ZP_LOCK();
     const u32 now = s_flip_request_count, i = (u32)(gcm_zp_slot(ea, 1) - s_zp_seq), word = vm_read32(ea);
-    const int early = word == 0xFFFFFFFFu;
+    const int own = !word && s_zo_wrote[i] && s_zo_wrote[i] == s_zp_seq[i] + 1u;
+    const int early = (own ? s_zo_word[i] : word) == 0xFFFFFFFFu;
     if (early) {
         if (now - s_zo_nflip[i] > 1u) gcm_zo_drop(s_zo_nkey[i]);
         gcm_zo_add(s_zo_nkey[i], key);
         s_zo_nflip[i] = now;
-    } else if (word == 0xFFFFu && vm_read32(ea - 4u) == s_zp_tslo[i]) {
+    } else if (own || (word == 0xFFFFu && vm_read32(ea - 4u) == s_zp_tslo[i])) {
         gcm_zo_add(s_zo_key[i], key);
     } else {                     /* the count is there, or the word is the title's own */
         gcm_zo_count(key, word != 0);
         key = 0;
     }
-    const ZoLast* e = key ? gcm_zo_slot(key, 0) : NULL;
+    ZoLast* e = key ? gcm_zo_slot(key, 0) : NULL;
     if (e && e->run >= ZO_RUN && now - e->since >= ZO_RUN && now - e->flip <= ZO_FLIPS &&
-        now - s_zo_view <= ZO_VIEW && now - s_zo_cut > ZO_CUT) {
+        now - s_zo_view <= ZO_VIEW && now - s_zo_cut > ZO_CUT && (s32)(now - e->until) >= 0) {
+        if (!own) {
+            s_zo_wrote[i] = s_zp_seq[i] + 1u;
+            s_zo_word[i] = word;
+            s_zo_mark[i] = vm_read32(ea + 4u);
+        }
         vm_write32(ea, 0u);
         if (early) vm_write32(ea + 4u, 0u);
+        if (!e->out) e->out = now ? now : 1u;
         s_zo_left_out++;
         hidden = 1;
+    } else if (own) {            /* made to read 0 for another mesh: not for this one */
+        vm_write32(ea, s_zo_word[i]);
+        vm_write32(ea + 4u, s_zo_mark[i]);
+        s_zo_wrote[i] = 0;
     }
     ZP_UNLOCK();
     return hidden;

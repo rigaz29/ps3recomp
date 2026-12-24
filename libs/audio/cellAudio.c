@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_settings.h"
 #include "ps3emu/thread_name.h"
 #include "audio_mix.h"
 
@@ -600,6 +601,32 @@ static void wasapi_note_error(HRESULT hr)
         InterlockedExchange(&s_wasapi_reopen, 1);
 }
 
+/* system.mute_background = on (PS3_MUTE_BACKGROUND): the sound fades out while another program's window is in front, and
+ * back in after. Asked ten times a second, so it can change as the title runs. No window in front, as for a moment
+ * while Windows changes from one to another, leaves it as it was. */
+static int audio_in_background(void)
+{
+    static ULONGLONG next;
+    static int away;
+    const ULONGLONG now = GetTickCount64();
+    if (now < next) return away;
+    next = now + 100;
+    int is = away;
+    if (!ps3_settings_bool("system", "mute_background", "PS3_MUTE_BACKGROUND", 0)) {
+        is = 0;
+    } else {
+        const HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg && GetWindowThreadProcessId(fg, &pid)) is = pid != GetCurrentProcessId();
+    }
+    if (is != away) {
+        static int said;
+        if (PS3_LOG_FIRST(said, 8))
+            fprintf(stderr, "[cellAudio] %s%c", is ? "another window is in front: silent" : "the window is in front: sound", 10);
+    }
+    return away = is;
+}
+
 static void audio_backend_submit(const float* samples, u32 num_samples)
 {
     if (!s_wasapi_render) return;
@@ -625,6 +652,9 @@ static void audio_backend_submit(const float* samples, u32 num_samples)
         static int mute = -1;
         if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
         memcpy(buf, samples, num_samples * s_out_ch * sizeof(float));
+        static u32 gain = AUDIO_FADE;
+        const int away = audio_in_background();
+        if (away || gain < AUDIO_FADE) audio_fade((float*)buf, num_samples, s_out_ch, away, &gain);
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
                                                mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
     } else if (FAILED(hr)) {

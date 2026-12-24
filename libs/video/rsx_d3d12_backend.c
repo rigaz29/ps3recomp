@@ -3917,7 +3917,7 @@ static int aa_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd);
  * R8G8B8A8 targets of the swap chain's size that every pass draws into as before (the scaling, SMAA, the overlay, a
  * screenshot of the output); before the present, hdr_encode takes that SDR picture into the swap chain's own buffer:
  * gamma 2.2 to linear, the highlights above a knee raised toward the peak (display.hdr_peak, nits; auto = what the
- * display reports, 400 to 2000) while the rest sits at paper white (display.hdr_paper_white, nits), BT.709 to BT.2020,
+ * display reports, 400 to 2000) while the rest sits at paper white (display.hdr_paper_white, nits; auto = Windows' SDR content brightness), BT.709 to BT.2020,
  * then PQ. Off with frame generation, whose swap chain is FSR's or Streamline's. */
 static int s_hdr;
 static float s_hdr_peak = 1000.0f, s_hdr_paper = 200.0f;
@@ -3926,6 +3926,42 @@ static ID3D12DescriptorHeap* s_hdr_rtv;           /* their RTVs */
 static ID3D12DescriptorHeap* s_hdr_srv;           /* SRVs of backbuffers[] (the SDR picture), shader visible */
 static ID3D12RootSignature* s_hdr_rs;
 static ID3D12PipelineState* s_hdr_pso;
+
+/* How bright Windows shows the white of SDR windows on the window's display, in nits (Settings, System, Display, HDR:
+ * SDR content brightness), or 0 when it does not say. */
+static float hdr_windows_white(void)
+{
+    struct { DISPLAYCONFIG_DEVICE_INFO_HEADER header; ULONG level; } w;   /* DISPLAYCONFIG_SDR_WHITE_LEVEL */
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(MonitorFromWindow(s_d3d.hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO*)&mi)) return 0.0f;
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np) return 0.0f;
+    DISPLAYCONFIG_PATH_INFO* path = (DISPLAYCONFIG_PATH_INFO*)calloc(np, sizeof *path);
+    DISPLAYCONFIG_MODE_INFO* mode = (DISPLAYCONFIG_MODE_INFO*)calloc(nm ? nm : 1, sizeof *mode);
+    float nits = 0.0f;
+    if (path && mode && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, path, &nm, mode, NULL) == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < np && nits == 0.0f; i++) {
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src;
+            memset(&src, 0, sizeof src);
+            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = sizeof src;
+            src.header.adapterId = path[i].sourceInfo.adapterId;
+            src.header.id = path[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS || wcscmp(src.viewGdiDeviceName, mi.szDevice)) continue;
+            memset(&w, 0, sizeof w);
+            w.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)11;   /* ..._GET_SDR_WHITE_LEVEL, Windows 10 1709 */
+            w.header.size = sizeof w;
+            w.header.adapterId = path[i].targetInfo.adapterId;
+            w.header.id = path[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&w.header) == ERROR_SUCCESS) nits = (float)w.level * 80.0f / 1000.0f;
+        }
+    }
+    free(path);
+    free(mode);
+    return nits;
+}
 
 static void hdr_start(void)
 {
@@ -3980,7 +4016,15 @@ static void hdr_start(void)
     float peak = (float)atof(pk ? pk : "0");
     if (peak <= 0.0f) peak = maxlum > 0.0f ? maxlum : 1000.0f;
     s_hdr_peak = peak < 400.0f ? 400.0f : peak > 2000.0f ? 2000.0f : peak;
-    float paper = (float)atof(ps3_settings_str("display", "hdr_paper_white", "D3D12_HDR_PAPER", "200"));
+    /* auto: as bright as Windows shows other windows, and no more than half the peak, which leaves the highlights room */
+    const char* pw = ps3_settings_str("display", "hdr_paper_white", "D3D12_HDR_PAPER", "auto");
+    float paper = (float)atof(pw ? pw : "0");
+    if (paper <= 0.0f) {
+        const float win = hdr_windows_white();
+        paper = win > 0.0f ? win : 200.0f;
+        if (paper > s_hdr_peak * 0.5f) paper = s_hdr_peak * 0.5f;
+        printf("[D3D12] HDR: Windows shows SDR white at %.0f nits%s%c", (double)win, win > 0.0f ? "" : " (it does not say: 200)", 10);
+    }
     s_hdr_paper = paper < 80.0f ? 80.0f : paper > 400.0f ? 400.0f : paper;
     if (s_hdr_paper > s_hdr_peak) s_hdr_paper = s_hdr_peak;
     s_hdr = 1;

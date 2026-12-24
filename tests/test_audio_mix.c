@@ -84,6 +84,19 @@ int main(void)
     audio_mix_port(m8, 8, mono, 1, 1, 0.5f);
     CHECK(m8[0] == 0.25f && m8[1] == 0.25f && m8[2] == 0 && m8[6] == 0);
 
+    /* The fade: untouched ends, no step over 1/AUDIO_FADE, the same gain for a frame's channels, across blocks. */
+    static float f[2 * AUDIO_FADE * 2];
+    uint32_t gain = AUDIO_FADE;
+    for (int dir = 1; dir >= 0; dir--) {
+        for (uint32_t i = 0; i < 2 * AUDIO_FADE * 2; i++) f[i] = 1.0f;
+        for (uint32_t at = 0; at < 2 * AUDIO_FADE; at += 256) audio_fade(f + at * 2, 256, 2, dir, &gain);
+        float was = dir ? 1.0f : 0.0f;
+        for (uint32_t i = 0; i < 2 * AUDIO_FADE; i++) {
+            CHECK(f[i * 2] == f[i * 2 + 1] && fabsf(f[i * 2] - was) <= 1.001f / (float)AUDIO_FADE);
+            was = f[i * 2];
+        }
+        CHECK(was == (dir ? 0.0f : 1.0f) && gain == (dir ? 0u : AUDIO_FADE));
+    }
     printf(fails ? "audio_mix: %d failed\n" : "audio_mix: ok\n", fails);
     return fails != 0;
 }

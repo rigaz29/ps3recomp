@@ -73,4 +73,17 @@ static inline void audio_mix_port(float* out, uint32_t out_ch, const float* src,
     }
 }
 
+#define AUDIO_FADE 1024u     /* frames from full to silence: 21 ms */
+
+/* n frames of ch channels with the fade's step for each: gain 0 (silence) to AUDIO_FADE. */
+static inline void audio_fade(float* s, uint32_t n, uint32_t ch, int away, uint32_t* gain)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (away) { if (*gain) --*gain; }
+        else if (*gain < AUDIO_FADE) ++*gain;
+        const float g = (float)*gain * (1.0f / (float)AUDIO_FADE);
+        for (uint32_t c = 0; c < ch; c++) *s++ *= g;
+    }
+}
+
 #endif /* PS3RECOMP_AUDIO_MIX_H */

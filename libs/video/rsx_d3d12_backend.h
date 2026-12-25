@@ -97,6 +97,10 @@ float rsx_d3d12_backend_wide_ratio(void);
 /* Where the game's window opens: on the monitor with this point on it (a launcher's window, say), given before the window is
  * made; centred in its work area, or covering it borderless. Without one, Windows places the window. */
 void rsx_d3d12_backend_open_on(int x, int y);
+
+/* Before init: 1 gives the window a thread of its own, so that holding or dragging its title bar does not stop the
+ * thread that drains and presents. rsx_d3d12_backend_pump_messages still says when it was closed. Off by default. */
+void rsx_d3d12_backend_window_thread(int on);
 /* That monitor's rectangle and work area, left, top, right, bottom in pixels: 1, or 0 when no point was given. */
 int rsx_d3d12_backend_open_monitor(int monitor[4], int work[4]);
 

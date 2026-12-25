@@ -3748,6 +3748,35 @@ static void d3d12_quit_asked(void)
     else s_d3d.window_closed = 1;
 }
 
+/* The window on a thread of its own (rsx_d3d12_backend_window_thread, before init). While the player holds or drags
+ * the title bar, or has its menu open, Windows keeps the window's thread in a loop of its own: with the window on the
+ * thread that drains and presents, the game stood still for as long. What messages touch here other threads may read
+ * already (RSX_RENDER_THREAD presents beside the window's thread). */
+static int s_win_thread;
+static u32 s_win_w, s_win_h;
+static char s_win_title[256];
+static SRWLOCK s_win_title_lock = SRWLOCK_INIT;
+#define WM_APP_TITLE (WM_APP + 1)   /* s_win_title is the title now */
+#define WM_APP_END   (WM_APP + 2)   /* the backend shuts down */
+
+/* D3D12_WINDOW_THREAD=0 or 1 goes before what the port asks for. */
+void rsx_d3d12_backend_window_thread(int on)
+{
+    const char* e = getenv("D3D12_WINDOW_THREAD");
+    s_win_thread = e ? atoi(e) != 0 : on != 0;
+}
+
+/* The window's title. SetWindowText waits for the window's thread, so that one is told and not waited for. */
+static void win_set_title(const char* t)
+{
+    if (!s_d3d.hwnd) return;
+    if (!s_win_thread) { SetWindowTextA(s_d3d.hwnd, t); return; }
+    AcquireSRWLockExclusive(&s_win_title_lock);
+    snprintf(s_win_title, sizeof s_win_title, "%s", t);
+    ReleaseSRWLockExclusive(&s_win_title_lock);
+    PostMessageA(s_d3d.hwnd, WM_APP_TITLE, 0, 0);
+}
+
 static int (*s_key_hook)(int vk);
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk)) { s_key_hook = fn; }
 
@@ -3755,11 +3784,22 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CLOSE:
-        /* With the render thread on, the window stays until the process ends:
-         * that thread may be presenting into it. The main loop ends the
+        /* With the render thread on, or a thread for the window, it stays until
+         * the process ends: another thread may be presenting into it. The main loop ends the
          * process on window_closed either way. */
         s_d3d.window_closed = 1;
-        if (s_rt_mode <= 0) DestroyWindow(hwnd);
+        if (s_rt_mode <= 0 && !s_win_thread) DestroyWindow(hwnd);
+        return 0;
+    case WM_APP_TITLE: {
+        char t[sizeof s_win_title];
+        AcquireSRWLockShared(&s_win_title_lock);
+        memcpy(t, s_win_title, sizeof t);
+        ReleaseSRWLockShared(&s_win_title_lock);
+        SetWindowTextA(hwnd, t);
+        return 0;
+    }
+    case WM_APP_END:
+        DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -3803,7 +3843,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
         } else if (wp == VK_ESCAPE && d3d12_esc_quits()) {
             s_d3d.window_closed = 1;
-            if (s_rt_mode <= 0) DestroyWindow(hwnd);   /* as WM_CLOSE */
+            if (s_rt_mode <= 0 && !s_win_thread) DestroyWindow(hwnd);   /* as WM_CLOSE */
         }
         return 0;
     }
@@ -3893,6 +3933,33 @@ static HWND create_window(u32 width, u32 height, const char* title)
     else if (!ps3_settings_ieq(mode, "windowed"))
         printf("[D3D12] display.mode = %s is not windowed or borderless; windowed\n", mode);
     return hwnd;
+}
+
+/* The window's own thread: makes it, says so, and takes its messages until it is gone. */
+static DWORD WINAPI win_thread(LPVOID made)
+{
+    extern char g_rsx_title_base[128];
+    ps3_thread_name("window");
+    s_d3d.hwnd = create_window(s_win_w, s_win_h, g_rsx_title_base);
+    const int ok = s_d3d.hwnd != NULL;
+    SetEvent((HANDLE)made);
+    MSG m;
+    while (ok && GetMessageA(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageA(&m);
+    }
+    return 0;
+}
+
+static int win_thread_start(u32 width, u32 height)
+{
+    s_win_w = width;
+    s_win_h = height;
+    HANDLE made = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = made ? CreateThread(NULL, 0, win_thread, made, 0, NULL) : NULL;
+    if (t) { WaitForSingleObject(made, INFINITE); CloseHandle(t); }
+    if (made) CloseHandle(made);
+    return s_d3d.hwnd != NULL;
 }
 
 /* ---------------------------------------------------------------------------
@@ -8393,7 +8460,7 @@ static void live_apply(void)
     const int fps = show_fps_read();
     if (fps != s_show_fps && (fps < 2 || s_d3d.ov_pso)) {
         if (fps >= 2) ovs_start();
-        if (s_show_fps == 1 && s_d3d.hwnd) SetWindowTextA(s_d3d.hwnd, g_rsx_title_base);
+        if (s_show_fps == 1) win_set_title(g_rsx_title_base);
         s_show_fps = fps;
         if (fps >= 2 && !s_gts_v) s_gts_v = gts_make();
     }
@@ -20322,7 +20389,7 @@ skip_dump_consider: ;
                 char tb[256];
                 snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
                          g_rsx_title_base, fps, s_dbg_last_draws, s_d3d.width, s_d3d.height);
-                SetWindowTextA(s_d3d.hwnd, tb);
+                win_set_title(tb);
             } else if (d3d12_show_fps() == 2) {
                 snprintf(s_ov_fps, sizeof s_ov_fps, "%.0f FPS", fps);
             }
@@ -23899,7 +23966,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         snprintf(g_rsx_title_base, sizeof(g_rsx_title_base), "%s",
                  title ? title : "ps3recomp");
     }
-    s_d3d.hwnd = create_window(width, height, title);
+    if (s_win_thread) win_thread_start(width, height);
+    else s_d3d.hwnd = create_window(width, height, title);
     if (!s_d3d.hwnd) {
         printf("[D3D12] ERROR: Window creation failed\n");
         return -1;
@@ -24017,7 +24085,8 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
 
-    if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
+    if (s_d3d.hwnd && s_win_thread) PostMessageA(s_d3d.hwnd, WM_APP_END, 0, 0);
+    else if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
 
     rsx_set_backend(NULL);
     s_d3d.initialized = 0;

@@ -412,6 +412,20 @@ static s32 dispatch_func_stat_full(uint32_t func_opd, int is_new, const char* di
  * `selected` receives the chosen directory ("" when none): the first listed
  * entry, else the new-save name, else the focus name. For a save with nothing
  * listed the new-save name wins -- headless, there is no user to pick. */
+typedef struct {
+    char name[CELL_SAVEDATA_DIRNAME_SIZE];
+    int  is_new;                                     /* the title's "new data", not saved yet */
+} SaveChoice;
+#define SAVE_WENT_BACK 0x100                         /* no result of a title's: the player left the list */
+static int savedata_pick(int is_save, const SaveChoice* c, int n, int at);
+
+static void read_guest_name(uint32_t ea, char* out, size_t cap)
+{
+    size_t i = 0;
+    for (; ea && i + 1 < cap && (out[i] = (char)vm_read8(ea + (uint32_t)i)) != 0; i++) {}
+    out[i] = 0;
+}
+
 static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* dirList,
                                 uint32_t dirCount, uint32_t setBuf_ea, int is_save,
                                 uint32_t userdata_ea, const char* who, char selected[64])
@@ -461,6 +475,43 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     }
     printf("[cellSaveData] %s returned cbResult.result=%d fixed=%u newData=%s -> '%s'%c",
            who, result, fixed_n, new_name ? "yes" : "no", selected, 10);
+    if (result != CELL_SAVEDATA_CBRESULT_OK_NEXT || !ps3_sysdlg_can_ask()) return result;
+
+    /* The PS3 shows the list and the player picks: the title's new save, then the saves it left in. Without this each
+     * press at a save point wrote over the one save there was, with nothing on the screen to say so (Ghost of Sparta:
+     * eight times in twelve seconds). */
+    enum { MOST = 256 };
+    SaveChoice* c = (SaveChoice*)calloc(MOST, sizeof *c);
+    if (!c) return result;
+    int n = 0, at = 0;
+    if (is_save && new_name) {
+        read_guest_name(new_name, c[n].name, sizeof c[n].name);
+        c[n].is_new = 1;
+        if (c[n].name[0]) n++;
+    }
+    const int first = n;
+    for (uint32_t i = 0; fixed && i < fixed_n && n < MOST; i++) {
+        read_guest_name(fixed + i * 48u, c[n].name, sizeof c[n].name);
+        if (c[n].name[0]) n++;
+    }
+    char focus_name[CELL_SAVEDATA_DIRNAME_SIZE] = "";
+    read_guest_name(focus, focus_name, sizeof focus_name);
+    switch (vm_read32(set_ea + 0)) {
+    case CELL_SAVEDATA_FOCUSPOS_DIRNAME:
+        for (int i = 0; i < n; i++) if (!strcmp(c[i].name, focus_name)) at = i;
+        break;
+    case CELL_SAVEDATA_FOCUSPOS_LISTTAIL:
+    case CELL_SAVEDATA_FOCUSPOS_OLDEST:  at = n - 1; break;
+    case CELL_SAVEDATA_FOCUSPOS_NEWDATA: at = 0; break;
+    default:                             at = first < n ? first : 0; break;   /* the list's head, the latest */
+    }
+    if (n) {
+        const int got = savedata_pick(is_save, c, n, at);
+        if (got < 0) { selected[0] = 0; result = SAVE_WENT_BACK; }
+        else snprintf(selected, 64, "%s", c[got].name);
+        printf("[cellSaveData] the player chose %s\n", got < 0 ? "to go back" : selected);
+    }
+    free(c);
     return result;
 }
 
@@ -548,6 +599,42 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
 #endif
 
     return count;
+}
+
+/* The list as the title's setList asks: by the time of the save or by its subtitle, descending or ascending. */
+typedef struct { CellSaveDataDirList e; long long mtime; char sub[CELL_SAVEDATA_SYSP_SUBTITLE_SIZE]; } SaveSort;
+static int s_sort_by_name, s_sort_up;
+static int save_sort_cmp(const void* a, const void* b)
+{
+    const SaveSort* x = (const SaveSort*)a; const SaveSort* y = (const SaveSort*)b;
+    const int r = s_sort_by_name ? strcmp(x->sub, y->sub) : (x->mtime > y->mtime) - (x->mtime < y->mtime);
+    return s_sort_up ? r : -r;
+}
+
+static void sort_save_dirs(CellSaveDataDirList* d, u32 n, u32 type, u32 order)
+{
+    SaveSort* s = n > 1 ? (SaveSort*)calloc(n, sizeof *s) : NULL;
+    CellSaveDataSystemFileParam* p = s ? (CellSaveDataSystemFileParam*)calloc(1, sizeof *p) : NULL;
+    if (p) {
+        for (u32 i = 0; i < n; i++) {
+            char path[1200];
+            struct stat st;
+            s[i].e = d[i];
+            snprintf(path, sizeof path, "%s/%s/PARAM.SFO", s_save_root, d[i].dirName);
+            if (stat(path, &st) == 0) s[i].mtime = (long long)st.st_mtime;
+            snprintf(path, sizeof path, "%s/%s", s_save_root, d[i].dirName);
+            memset(p, 0, sizeof *p);
+            read_param_sfo(path, p);
+            memcpy(s[i].sub, p->subTitle, sizeof s[i].sub);
+            s[i].sub[sizeof s[i].sub - 1] = 0;
+        }
+        s_sort_by_name = type == CELL_SAVEDATA_SORTTYPE_SUBTITLE;
+        s_sort_up = order == CELL_SAVEDATA_SORTORDER_ASCENT;
+        qsort(s, n, sizeof *s, save_sort_cmp);
+        for (u32 i = 0; i < n; i++) d[i] = s[i].e;
+    }
+    free(p);
+    free(s);
 }
 
 /* System metadata belongs to the service, not the guest file list. */
@@ -1235,6 +1322,8 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
         savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8)) ?
             savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8)) : "",
         dirList, dir_max);
+    sort_save_dirs(dirList, dirCount < dir_max ? dirCount : dir_max, vm_read32((u32)(uintptr_t)setList + 0),
+                   vm_read32((u32)(uintptr_t)setList + 4));
 
     /* Call list callback */
     CellSaveDataCBResult cbResult;
@@ -1258,6 +1347,10 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
+    }
+    if (cbResult.result == SAVE_WENT_BACK) {
+        free(dirList);
+        return CELL_SAVEDATA_RET_CANCEL;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
@@ -1296,6 +1389,8 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
         savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8)) ?
             savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8)) : "",
         dirList, dir_max);
+    sort_save_dirs(dirList, dirCount < dir_max ? dirCount : dir_max, vm_read32((u32)(uintptr_t)setList + 0),
+                   vm_read32((u32)(uintptr_t)setList + 4));
 
     CellSaveDataCBResult cbResult;
     memset(&cbResult, 0, sizeof(cbResult));
@@ -1318,6 +1413,10 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
+    }
+    if (cbResult.result == SAVE_WENT_BACK) {
+        free(dirList);
+        return CELL_SAVEDATA_RET_CANCEL;
     }
     if (!selectedDir[0] && dirCount > 0)
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
@@ -1596,6 +1695,65 @@ static void first_line(const char* s, char* out, size_t cap)
     out[n] = 0;
 }
 
+/* A save's picture, ICON0.PNG, if it is one the question can show. */
+static void dialog_icon(PS3SysDialog* d, const char* save_path)
+{
+    char icon_path[1200];
+    snprintf(icon_path, sizeof icon_path, "%s/ICON0.PNG", save_path);
+    int w = 0, h = 0, c = 0;
+    unsigned char* px = stbi_load(icon_path, &w, &h, &c, 4);
+    if (px && w > 0 && h > 0 && w <= PS3_SYSDLG_ICON_W && h <= PS3_SYSDLG_ICON_H) {
+        memcpy(d->icon, px, (size_t)w * (size_t)h * 4);
+        d->iw = w;
+        d->ih = h;
+    }
+    if (px) stbi_image_free(px);
+}
+
+/* The saves c[0..n) one at a time, up and down between them, c[at] first: the one the player takes, -1 to go back. */
+static int savedata_pick(int is_save, const SaveChoice* c, int n, int at)
+{
+    int got = -1;
+    PS3SysDialog* d = (PS3SysDialog*)malloc(sizeof *d);
+    CellSaveDataSystemFileParam* p = (CellSaveDataSystemFileParam*)malloc(sizeof *p);
+    for (; d && p;) {
+        memset(d, 0, sizeof *d);
+        memset(p, 0, sizeof *p);
+        if (n > 1) snprintf(d->title, sizeof d->title, "%s  -  %d of %d, up or down for another", is_save ? "Save" : "Load", at + 1, n);
+        else       snprintf(d->title, sizeof d->title, "%s", is_save ? "Save" : "Load");
+        int k = 0;
+        if (c[at].is_new) {
+            snprintf(d->line[k++], sizeof d->line[0], "New Saved Data");
+        } else {
+            char path[1100];
+            snprintf(path, sizeof path, "%s/%s", s_save_root, c[at].name);
+            read_param_sfo(path, p);
+            first_line(p->subTitle[0] ? p->subTitle : p->title[0] ? p->title : c[at].name, d->line[k++], sizeof d->line[0]);
+            p->detail[sizeof p->detail - 1] = 0;
+            for (const char* s = p->detail; *s && k < PS3_SYSDLG_LINES - 1;) {
+                first_line(s, d->line[k], sizeof d->line[0]);
+                if (d->line[k][0]) k++;
+                while (*s && *s != '\n') s++;
+                if (*s) s++;
+            }
+            dialog_icon(d, path);
+        }
+        snprintf(d->line[k++], sizeof d->line[0], "%s", !is_save ? "Load this saved data?" :
+                 c[at].is_new ? "Save the game here?" : "Overwrite this saved data?");
+        d->nlines = k;
+        snprintf(d->choice[0], sizeof d->choice[0], "Yes");
+        snprintf(d->choice[1], sizeof d->choice[1], "No");
+        d->pages = n > 1;
+        const int a = ps3_sysdlg_ask(d, 1);
+        if (a == PS3_SYSDLG_PREV)      at = (at + n - 1) % n;
+        else if (a == PS3_SYSDLG_NEXT) at = (at + 1) % n;
+        else { got = a == 0 ? at : -1; break; }
+    }
+    free(d);
+    free(p);
+    return got;
+}
+
 /* Ask the player whether to delete the save at save_path: 1 yes. */
 static int savedata_ask_delete(const char* save_path, const char* dirName)
 {
@@ -1614,18 +1772,7 @@ static int savedata_ask_delete(const char* save_path, const char* dirName)
     snprintf(d->choice[0], sizeof d->choice[0], "Yes");
     snprintf(d->choice[1], sizeof d->choice[1], "No");
     d->focus = 1;
-    {   /* its picture, ICON0.PNG, if it is one the question can show */
-        char icon_path[1200];
-        snprintf(icon_path, sizeof icon_path, "%s/ICON0.PNG", save_path);
-        int w = 0, h = 0, c = 0;
-        unsigned char* px = stbi_load(icon_path, &w, &h, &c, 4);
-        if (px && w > 0 && h > 0 && w <= PS3_SYSDLG_ICON_W && h <= PS3_SYSDLG_ICON_H) {
-            memcpy(d->icon, px, (size_t)w * (size_t)h * 4);
-            d->iw = w;
-            d->ih = h;
-        }
-        if (px) stbi_image_free(px);
-    }
+    dialog_icon(d, save_path);
     const int yes = ps3_sysdlg_ask(d, 1) == 0;
     free(d);
     free(p);

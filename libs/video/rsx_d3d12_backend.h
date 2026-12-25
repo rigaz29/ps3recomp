@@ -90,6 +90,10 @@ int rsx_d3d12_backend_live(const char* section, const char* key);
 void rsx_d3d12_backend_trophy(const char* caption, const char* name, int grade,
                               const unsigned char* icon, int w, int h);
 
+/* What a system question's hint calls the pad's cross and circle, UTF-8 and short ("A", "Space"), for a port that shows the
+ * buttons of the controller or keyboard in use; NULL for their signs. Any thread, any time. */
+void rsx_d3d12_backend_dialog_buttons(const char* cross, const char* circle);
+
 /* How much wider than the title's 16:9 the picture is to be: 1 unless display.ultrawide is on and the monitor the game is on
  * (or display.window_size, windowed) is wider. */
 float rsx_d3d12_backend_wide_ratio(void);

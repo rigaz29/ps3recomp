@@ -7191,6 +7191,20 @@ static void ovd_glyph(float* p, float px, float py, float cx, float cy, float R,
     }
 }
 
+/* The names of the pad's cross and circle for its hint, in place of their signs ("" for the signs), and a number that moves
+ * on with them. */
+static char s_ovd_name[2][16];
+static volatile LONG s_ovd_names;
+static SRWLOCK s_ovd_lock = SRWLOCK_INIT;
+void rsx_d3d12_backend_dialog_buttons(const char* cross, const char* circle)
+{
+    AcquireSRWLockExclusive(&s_ovd_lock);
+    snprintf(s_ovd_name[0], sizeof s_ovd_name[0], "%s", cross ? cross : "");
+    snprintf(s_ovd_name[1], sizeof s_ovd_name[1], "%s", circle ? circle : "");
+    ReleaseSRWLockExclusive(&s_ovd_lock);
+    InterlockedIncrement(&s_ovd_names);
+}
+
 static void ovd_render(const PS3SysDialog* d, u32 font_px, u32* pw, u32* ph)
 {
     static HDC dc;
@@ -7270,8 +7284,23 @@ static void ovd_render(const PS3SysDialog* d, u32 font_px, u32* pw, u32* ph)
     GetTextExtentPoint32W(dc, L"Select", 6, &s_sel);
     GetTextExtentPoint32W(dc, L"Back", 4, &s_back);
     const int gsz = u * 19 / 20, ggap = u * 7 / 20, sgap = u * 6 / 5;
-    const int hint_w = gsz + ggap + s_sel.cx + sgap + gsz + ggap + s_back.cx;
-    const int g0 = (W - hint_w) / 2, t0 = g0 + gsz + ggap, g1 = t0 + s_sel.cx + sgap, t1 = g1 + gsz + ggap;
+    /* each button's name when it has one, on a key or a button as wide as that takes */
+    char name[2][16];
+    int gw[2] = { gsz, gsz };
+    AcquireSRWLockShared(&s_ovd_lock);
+    memcpy(name[0], s_ovd_name[d->enter_circle ? 1 : 0], sizeof name[0]);
+    memcpy(name[1], s_ovd_name[d->enter_circle ? 0 : 1], sizeof name[1]);
+    ReleaseSRWLockShared(&s_ovd_lock);
+    for (int i = 0; i < 2; i++) {
+        SIZE s = { 0, 0 };
+        if (!name[i][0] || !MultiByteToWideChar(CP_UTF8, 0, name[i], -1, w, 256)) continue;
+        GetTextExtentPoint32W(dc, w, (int)wcslen(w), &s);
+        if (s.cx + u / 2 > gw[i]) gw[i] = s.cx + u / 2;
+    }
+    const int hint_w = gw[0] + ggap + s_sel.cx + sgap + gw[1] + ggap + s_back.cx;
+    const int g0 = (W - hint_w) / 2, t0 = g0 + gw[0] + ggap, g1 = t0 + s_sel.cx + sgap, t1 = g1 + gw[1] + ggap;
+    if (name[0][0]) OVD_TEXT(f_small, name[0], g0, hint_y, g0 + gw[0], hint_y + hint_h, one | DT_CENTER);
+    if (name[1][0]) OVD_TEXT(f_small, name[1], g1, hint_y, g1 + gw[1], hint_y + hint_h, one | DT_CENTER);
     OVD_TEXT(f_small, "Select", t0, hint_y, t0 + s_sel.cx + 2, hint_y + hint_h, one | DT_LEFT);
     OVD_TEXT(f_small, "Back", t1, hint_y, t1 + s_back.cx + 2, hint_y + hint_h, one | DT_LEFT);
 #undef OVD_TEXT
@@ -7340,8 +7369,12 @@ static void ovd_render(const PS3SysDialog* d, u32 font_px, u32* pw, u32* ph)
             /* the hint's two buttons */
             if (y >= hint_y && y < hint_y + hint_h) {
                 const float cy = (float)hint_y + (float)hint_h * 0.5f, R = (float)gsz * 0.5f;
-                ovd_glyph(p, px, py, (float)g0 + R, cy, R, d->enter_circle);
-                ovd_glyph(p, px, py, (float)g1 + R, cy, R, !d->enter_circle);
+                for (int i = 0; i < 2; i++) {
+                    const float gx = (float)(i ? g1 : g0);
+                    if (!name[i][0]) { ovd_glyph(p, px, py, gx + R, cy, R, i ? !d->enter_circle : d->enter_circle); continue; }
+                    const float k = ovd_box(px, py, gx, cy - R, gx + (float)gw[i], cy + R, gw[i] > gsz ? R * 0.45f : R);
+                    ovd_over(p, 0.30f, 0.31f, 0.36f, k);
+                }
             }
             /* the text, in its part's colour */
             const u32 t = bits[(size_t)y * OV_W + x];
@@ -7441,11 +7474,14 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     /* A system question: drawn when it changes (the cursor moves), into its band every frame it is up. */
     static PS3SysDialog s_dlg_view;
     static unsigned dlg_shown;
+    static LONG dlg_names;
     static u32 dlg_px, dw, dh;
     if (dlg) {
-        if (dlg != dlg_shown || dlg_px != font_px) {
+        const LONG names = s_ovd_names;
+        if (dlg != dlg_shown || dlg_px != font_px || dlg_names != names) {
             if (ps3_sysdlg_view(&s_dlg_view)) ovd_render(&s_dlg_view, font_px, &dw, &dh);
             dlg_shown = dlg;
+            dlg_names = names;
             dlg_px = font_px;
         }
         memcpy(s_d3d.ov_up_ptr[fi] + (size_t)OVD_Y0 * OV_W * 4, s_ovd_img, sizeof s_ovd_img);

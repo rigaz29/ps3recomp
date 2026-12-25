@@ -20690,6 +20690,19 @@ static u32 upload_quads_from_rsx(u32 first, u32 count)
 typedef struct { float v[4]; } VPSlot;
 #define VP_VERT_STRIDE (16 * sizeof(VPSlot))   /* 256 */
 
+/* The vertices the frame's half of vp_vb still takes. Past the end a frame loses the rest of its draws, its copy to
+ * the display buffer last: the picture then stands still while the title goes on (God of War Origins Collection:
+ * 3 s in a scene of Ghost of Sparta), and nothing but this said so. */
+static u32 vb_room(u32 want)
+{
+    const u32 room = (u32)(((u64)MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE);
+    static int n = 0;
+    if (want > room && PS3_LOG_FIRST(n, 4))
+        fprintf(stderr, "[D3D12] the frame's vertex buffer is full (%u vertices, room for %u, %u asked):"
+                        " the frame loses draws%c", (u32)MAX_VERTICES, room, want, 10);
+    return room;
+}
+
 
 void rsx_vtx_pos_dbg(const rsx_state* state, const float* v, u32 n);
 
@@ -21809,7 +21822,7 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
     u32 quads = count / 4;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room(quads * 6);
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
@@ -21842,7 +21855,7 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room(count);
     if (count > maxv) { s_drop_draws++;
         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
@@ -21920,17 +21933,16 @@ static u32 strip_origin(const rsx_state* state, u32 first, u32 count, int fan, i
  * non-indexed 4-vertex strip (prim 6); without this it fell to the fixed-
  * function fallback with is_vp=0 (no vertex-program transform -> the quad
  * collapsed to a line) and textured=0 (the Y/U/V planes never sampled). */
-static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan)
+static u32 upload_strip_vp(const rsx_state* state, u32 origin, u32 first, u32 count, int fan)
 {
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
-    const u32 origin = strip_origin(state, first, count, fan, 0);
     const u32 had = first - origin, total = had + count;   /* vertices of it before this batch, and with it */
     if (total < 3) return 0;
     const u32 t0 = had > 2 ? had - 2 : 0;
     u32 tris = total - 2;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room((tris - t0) * 3);
     if ((tris - t0) * 3 > maxv) tris = t0 + maxv / 3;
     first = origin;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
@@ -21975,7 +21987,7 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     u32 quads = count / 4;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room(quads * 6);
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
@@ -22535,60 +22547,14 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
     return count;
 }
 
-/* Returns the number of indices taken; 0 means "use another path". */
-static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int cont)
+/* The vertex bytes of a raw segment, for the count indices [lo, hi] written at vp_ib_offset, and its header.
+ * pv: the segment it goes on from, whose rem last indices move into this one. ip: the guest's index array, first
+ * the batch's place in it, NULL for a draw without one. Returns count; 0 means "use another path". */
+static u32 raw_segment(const rsx_state* state, u32 first, u32 count, u32 lo, u32 hi, VPRawSeg* pv, u32 rem,
+                       const u8* ip, int sixteen)
 {
     extern uint8_t* vm_base;
     extern u32 cellGcmResolveLocated(int local, u32 offset);
-    if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped || !count) return 0;
-    if (!state->vertex_attribs[0].enabled) return 0;
-    if (s_d3d.vp_ib_offset + count > VP_MAX_INDICES) { ib_full_note(count); return 0; }
-    if (s_seg_n >= VP_MAX_SEGS) return 0;
-    { static int pos = -1; if (pos < 0) pos = getenv("VTX_POS") ? 1 : 0; if (pos) return 0; }
-    {   u32 kio = 0;
-        rsx_kept* k = kept_find(state, &kio);
-        if (k) {
-            const u32 taken = upload_tris_kept(state, k, kio, first, count);
-            if (taken) return taken;
-            kept_fill(state, k, kio, first, count);
-        }
-    }
-
-    const int ilocal = ((state->index_array_dma & 0xF) == 0);
-    const u8* ip = vm_base + cellGcmResolveLocated(ilocal, state->index_array_offset);
-    const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
-#define RAW_IX(kk) (sixteen ? (((u32)ip[(kk) * 2] << 8) | ip[(kk) * 2 + 1]) \
-                            : (((u32)ip[(kk) * 4] << 24) | ((u32)ip[(kk) * 4 + 1] << 16) | \
-                               ((u32)ip[(kk) * 4 + 2] << 8) | ip[(kk) * 4 + 3]))
-    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
-    u32 lo, hi;
-    /* VTX_IX_SIMD=0: a word at a time, as before (rsx_index_copy.h). */
-    { static int simd = -1;
-      if (simd < 0) { const char* e = getenv("VTX_IX_SIMD"); simd = e ? atoi(e) : 1; }
-      const u8* src = ip + (u64)first * (sixteen ? 2u : 4u);
-      if (simd) rsx_index_copy_be(src, count, sixteen, ib, &lo, &hi);
-      else      rsx_index_copy_be_scalar(src, count, sixteen, ib, &lo, &hi); }
-    VPRawSeg* pv = (cont && s_seg_n) ? &s_seg[s_seg_n - 1] : NULL;
-    if (pv && pv->lo <= lo && hi <= pv->hi) {      /* the previous copy covers it */
-        if (s_vs_on > 0) s_vs.raw_ext++;
-        pv->count += count;
-        s_d3d.vp_ib_offset += count;
-        return count;
-    }
-    /* The previous segment's unfinished triangle moves into this one. Its
-     * indices are the ones just before `first`: a run's batches are
-     * consecutive in the index array. */
-    const u32 rem = pv ? pv->count % 3 : 0;
-    for (u32 r = 1; r <= rem; r++) {
-        const u32 ix = RAW_IX(first - r);
-        if (ix < lo) lo = ix;
-        if (ix > hi) hi = ix;
-    }
-#undef RAW_IX
-    /* A first batch spread much wider than its count goes to the ix path, but for one the vertex
-     * pass lights: there its block would be lit on the CPU. */
-    if (!cont && hi - lo >= 4u * count + 256u && !vpass_wants(state)) return 0;
-
     /* The bytes each enabled array can be read at, [start, end). */
     VPRawArr ar[16];
     int na = 0;
@@ -22657,7 +22623,7 @@ static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int 
     sg->hdr      = (u32)hdr;
     sg->lo = lo; sg->hi = hi;
     sg->lit = 0; sg->lhdr = 0;
-    if (s_vpass.set) {          /* the vertex pass: a lit copy, if a record names these vertexes */
+    if (s_vpass.set && ip) {    /* the vertex pass: a lit copy, if a record names these vertexes */
         int g0 = -1;
         for (int j = 0; j < na; j++) if (ar[j].slot == 0) g0 = (int)ar[j].grp;
         if (g0 >= 0)
@@ -22670,6 +22636,106 @@ static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int 
     return count;
 }
 
+/* Returns the number of indices taken; 0 means "use another path". */
+static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int cont)
+{
+    extern uint8_t* vm_base;
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
+    if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped || !count) return 0;
+    if (!state->vertex_attribs[0].enabled) return 0;
+    if (s_d3d.vp_ib_offset + count > VP_MAX_INDICES) { ib_full_note(count); return 0; }
+    if (s_seg_n >= VP_MAX_SEGS) return 0;
+    { static int pos = -1; if (pos < 0) pos = getenv("VTX_POS") ? 1 : 0; if (pos) return 0; }
+    {   u32 kio = 0;
+        rsx_kept* k = kept_find(state, &kio);
+        if (k) {
+            const u32 taken = upload_tris_kept(state, k, kio, first, count);
+            if (taken) return taken;
+            kept_fill(state, k, kio, first, count);
+        }
+    }
+
+    const int ilocal = ((state->index_array_dma & 0xF) == 0);
+    const u8* ip = vm_base + cellGcmResolveLocated(ilocal, state->index_array_offset);
+    const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+#define RAW_IX(kk) (sixteen ? (((u32)ip[(kk) * 2] << 8) | ip[(kk) * 2 + 1]) \
+                            : (((u32)ip[(kk) * 4] << 24) | ((u32)ip[(kk) * 4 + 1] << 16) | \
+                               ((u32)ip[(kk) * 4 + 2] << 8) | ip[(kk) * 4 + 3]))
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+    u32 lo, hi;
+    /* VTX_IX_SIMD=0: a word at a time, as before (rsx_index_copy.h). */
+    { static int simd = -1;
+      if (simd < 0) { const char* e = getenv("VTX_IX_SIMD"); simd = e ? atoi(e) : 1; }
+      const u8* src = ip + (u64)first * (sixteen ? 2u : 4u);
+      if (simd) rsx_index_copy_be(src, count, sixteen, ib, &lo, &hi);
+      else      rsx_index_copy_be_scalar(src, count, sixteen, ib, &lo, &hi); }
+    VPRawSeg* pv = (cont && s_seg_n) ? &s_seg[s_seg_n - 1] : NULL;
+    if (pv && pv->lo <= lo && hi <= pv->hi) {      /* the previous copy covers it */
+        if (s_vs_on > 0) s_vs.raw_ext++;
+        pv->count += count;
+        s_d3d.vp_ib_offset += count;
+        return count;
+    }
+    /* The previous segment's unfinished triangle moves into this one. Its
+     * indices are the ones just before `first`: a run's batches are
+     * consecutive in the index array. */
+    const u32 rem = pv ? pv->count % 3 : 0;
+    for (u32 r = 1; r <= rem; r++) {
+        const u32 ix = RAW_IX(first - r);
+        if (ix < lo) lo = ix;
+        if (ix > hi) hi = ix;
+    }
+#undef RAW_IX
+    /* A first batch spread much wider than its count goes to the ix path, but for one the vertex
+     * pass lights: there its block would be lit on the CPU. */
+    if (!cont && hi - lo >= 4u * count + 256u && !vpass_wants(state)) return 0;
+
+    return raw_segment(state, first, count, lo, hi, pv, rem, ip, sixteen);
+}
+
+/* DRAW_ARRAYS on the raw path: the indices the primitive stands for, made here, over the guest's own vertex bytes.
+ * The CPU's conversion writes each corner of each triangle as 256 bytes, so a strip of n vertices took 768 n of the
+ * frame's 96 MB; Ghost of Sparta draws everything in strips without indices, and ran out. origin: where the strip or
+ * fan began (strip_origin). Returns the indices written; 0 means "use another path". VTX_RAW_ARRAYS=0: never. */
+static u32 upload_arrays_vp_raw(const rsx_state* state, u32 primitive, u32 origin, u32 first, u32 count, int cont)
+{
+    extern uint8_t* vm_base;
+    if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
+    if (!state->vertex_attribs[0].enabled || s_seg_n >= VP_MAX_SEGS) return 0;
+    const u32 had = first - origin, total = had + count;   /* vertices of the strip before this batch, and with it */
+    const u32 t0 = had > 2 ? had - 2 : 0;                  /* its triangles drawn already */
+    u32 n;
+    switch (primitive) {
+    case RSX_PRIMITIVE_TRIANGLES: n = count; break;
+    case RSX_PRIMITIVE_QUADS:     n = count / 4 * 6; break;
+    default:                      n = total > 2 + t0 ? (total - 2 - t0) * 3 : 0; break;
+    }
+    if (!n) return 0;
+    if (s_d3d.vp_ib_offset + n > VP_MAX_INDICES) { ib_full_note(n); return 0; }
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+    u32 lo = first, hi = first + count - 1;
+    if (primitive == RSX_PRIMITIVE_TRIANGLES) {
+        for (u32 k = 0; k < n; k++) ib[k] = first + k;
+    } else if (primitive == RSX_PRIMITIVE_QUADS) {
+        for (u32 q = 0; q < count / 4; q++, ib += 6) {
+            const u32 v = first + q * 4;
+            ib[0] = v; ib[1] = v + 1; ib[2] = v + 2; ib[3] = v; ib[4] = v + 2; ib[5] = v + 3;
+        }
+    } else {
+        const int fan = primitive == RSX_PRIMITIVE_TRIANGLE_FAN;
+        lo = fan ? origin : origin + t0;
+        for (u32 t = t0; t < total - 2; t++, ib += 3) {
+            const u32 odd = !fan && (t & 1);               /* every other triangle of a strip is wound the other way */
+            ib[0] = fan ? origin : origin + t;
+            ib[1] = origin + t + 1 + odd;
+            ib[2] = origin + t + 2 - odd;
+        }
+    }
+    VPRawSeg* pv = (cont && s_seg_n) ? &s_seg[s_seg_n - 1] : NULL;
+    const u32 rem = pv ? pv->count % 3 : 0;                /* a list's: the indices just before first */
+    return raw_segment(state, first, n, lo - rem, hi, pv, rem, NULL, 0);
+}
+
 static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
 {
     extern uint8_t* vm_base;
@@ -22677,7 +22743,7 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room(count);
     if (count > maxv) { s_drop_draws++;
         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
@@ -22900,7 +22966,7 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     if (total < 3) return 0;
     const u32 t0 = had > 2 ? had - 2 : 0;
     u32 tris = total - 2;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = vb_room((tris - t0) * 3);
     if ((tris - t0) * 3 > maxv) tris = t0 + maxv / 3;
     first = origin;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
@@ -22982,6 +23048,29 @@ static void surf_dbg(const rsx_state* st)
             st->surface_zeta_pitch, st->surface_format, st->shader_program, 10);
 }
 
+static int arrays_raw_on(const rsx_state* st)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("VTX_RAW_ARRAYS"); on = raw_on() && !(e && e[0] == '0'); }
+    if (!on || !st || !st->shader_program || st->vp_ucode_bytes < 16) return 0;
+    const int vsi = vp_get_vs(st);
+    return vsi >= 0 && vp_vs_raw(vsi) != NULL;
+}
+
+/* A record of draw_arrays: on the raw path its indices and segments, else no index. */
+static void rec_arrays_raw(D3D12DrawRecord* dr, int raw, u32 ib0, u32 seg0, u32 n)
+{
+    dr->indexed = dr->raw = raw;
+    if (!raw) return;
+    dr->vb_byte_offset = 0;
+    dr->vertex_count   = 0;
+    dr->ib_first       = ib0;
+    dr->index_count    = n;
+    dr->seg_first      = seg0;
+    dr->seg_n          = s_seg_n - seg0;
+    s_ix_run_valid     = 0;
+}
+
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
     if (s_rt_mode > 0) rt_publish();   /* RSX_RENDER_THREAD: the records before the last are done */
@@ -23021,11 +23110,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
          * off-screen. Untextured VP draws now render via the colour PSO. */
         if (s_d3d.vp_vb_mapped && s_d3d.vp_root_sig) {
             u32 rec = s_d3d.vp_vb_offset;
-            u32 emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
+            const u32 ib0 = s_d3d.vp_ib_offset, seg0 = s_seg_n;
+            u32 emitted = arrays_raw_on(s_d3d.current_rsx_state)
+                ? upload_arrays_vp_raw(s_d3d.current_rsx_state, primitive, first, first, count, 0) : 0;
+            const int raw_used = emitted != 0;
+            if (!raw_used) emitted = upload_quads_vp(s_d3d.current_rsx_state, first, count);
             if (emitted && rsx_draw_room()) {
                 D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
                 dr->vb_byte_offset = rec;
                 dr->vertex_count   = emitted;
+                rec_arrays_raw(dr, raw_used, ib0, seg0, emitted);
                 dr->topology       = RSX_TOPOLOGY_TRIANGLES;
                 dr->textured       = s_d3d.tex_bound;
                 dr->is_vp          = 1;
@@ -23081,6 +23175,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
                 rec_scissor(dr);
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+                if (dr->raw) vp_record_raw_cb(s_d3d.draw_count, s_d3d.current_rsx_state);
                 if (vp_cb_commit(dr, s_d3d.draw_count)) s_d3d.draw_count++;
                 else s_d3d.merge_prev_draw = 0;   /* dropped: no record to merge the next one into */
             }
@@ -23118,9 +23213,30 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
         u32 rec = s_d3d.vp_vb_offset;
-        u32 emitted = (primitive == RSX_PRIMITIVE_TRIANGLES)
-            ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
-            : upload_strip_vp(s_d3d.current_rsx_state, first, count, primitive == RSX_PRIMITIVE_TRIANGLE_FAN);
+        const u32 ib0 = s_d3d.vp_ib_offset, seg0 = s_seg_n;
+        const int list = primitive == RSX_PRIMITIVE_TRIANGLES, fan = primitive == RSX_PRIMITIVE_TRIANGLE_FAN;
+        const u32 origin = list ? first : strip_origin(s_d3d.current_rsx_state, first, count, fan, 0);
+        /* A batch in the middle of another path's list stays on that path, as in d3d12_draw_indexed. */
+        const D3D12DrawRecord* last = s_d3d.draw_count ? &s_d3d.draws[s_d3d.draw_count - 1] : NULL;
+        const int mid_stream = list && last && s_d3d.merge_prev_draw && s_d3d.merge_first_end == first &&
+            last->begin_epoch == s_d3d.current_rsx_state->begin_epoch;
+        u32 emitted = 0;
+        int raw_used = 0;
+        if (arrays_raw_on(s_d3d.current_rsx_state) && (!mid_stream || last->raw)) {
+            const int cont = list && raw_can_continue(first);
+            emitted = upload_arrays_vp_raw(s_d3d.current_rsx_state, primitive, origin, first, count, cont);
+            raw_used = emitted != 0;
+            if (raw_used && cont) {            /* a batch of the previous record's run */
+                D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
+                pv->index_count += emitted;
+                pv->seg_n = s_seg_n - pv->seg_first;
+                s_d3d.merge_first_end = first + count;
+                return;
+            }
+        }
+        if (!raw_used)
+            emitted = list ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
+                           : upload_strip_vp(s_d3d.current_rsx_state, origin, first, count, fan);
         /* RSX splits one primitive stream across several DRAW_ARRAYS entries
          * inside a single BEGIN/END (each carries at most 256 vertices), and the
          * hardware concatenates them before assembling primitives. Recording a
@@ -23130,7 +23246,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
          * rendered as spike triangles with a zero texcoord along the tub rim.
          * The batches land contiguously in the vertex buffer, so extending the
          * previous record is all that is needed to restore the stream. */
-        if (emitted && s_d3d.merge_prev_draw && s_d3d.draw_count > 0 &&
+        if (emitted && !raw_used && s_d3d.merge_prev_draw && s_d3d.draw_count > 0 &&
             s_d3d.merge_first_end == first) {
             D3D12DrawRecord* pv = &s_d3d.draws[s_d3d.draw_count - 1];
             u32 fpnow = s_d3d.current_rsx_state
@@ -23149,6 +23265,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count];
             dr->vb_byte_offset = rec;
             dr->vertex_count   = emitted;
+            rec_arrays_raw(dr, raw_used, ib0, seg0, emitted);
             dr->topology       = RSX_TOPOLOGY_TRIANGLES;
             dr->textured       = s_d3d.tex_bound;
             dr->is_vp          = 1;
@@ -23198,6 +23315,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
             rec_scissor(dr);
             vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+            if (dr->raw) vp_record_raw_cb(s_d3d.draw_count, s_d3d.current_rsx_state);
             if (!vp_cb_commit(dr, s_d3d.draw_count)) {
                 s_d3d.merge_prev_draw = 0;    /* dropped: no record to merge the next one into */
                 return;

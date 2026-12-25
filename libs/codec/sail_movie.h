@@ -42,6 +42,11 @@ const u8* sail_movie_picture(SailMovie* m, u32* width, u32* height, u64* pts);
 
 /* Everything decoded has been handed out and the last picture has had its time. Never while repeating. */
 int sail_movie_done(SailMovie* m);
+
+/* Counts so far. late: replaced by a newer one before it was asked for; lost: no room in the queue; uneven: not one
+ * picture's length after the one before. */
+typedef struct { u32 decoded, shown, late, lost, uneven; } SailMovieCounts;
+void sail_movie_counts(SailMovie* m, SailMovieCounts* out);
 u64  sail_movie_played(SailMovie* m);   /* how far the media time has come, 90 kHz */
 
 #ifdef __cplusplus

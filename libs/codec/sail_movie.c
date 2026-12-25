@@ -23,6 +23,7 @@
 #define RING          96000u          /* samples a track: 2 s */
 #define WANT_SAMPLES  19200u          /* 0.4 s */
 #define AT3P_SAMPLES  2048u
+#define NO_PTS        0xFFFFFFFFu     /* an access unit the stream gives no time */
 #define TICKS(samples) ((u64)(samples) * 15 / 8)   /* 48 kHz -> 90 kHz */
 
 typedef struct {
@@ -70,6 +71,7 @@ struct SailMovie {
     Picture shown;                    /* handed out */
     u32   ticks;                      /* a picture's length */
     u64   last_pts;                   /* the last picture decoded */
+    SailMovieCounts n;
 
     /* the clock: media time `at` when the counter read `when` */
     int   clock_set;
@@ -105,15 +107,21 @@ static void picture_out(void* arg, const VdecFfPicture* pic)
     SailMovie* m = (SailMovie*)arg;
     AcquireSRWLockExclusive(&m->lock);
     if (pic->frame_ticks) m->ticks = pic->frame_ticks;
-    m->last_pts = pic->token;
+    /* A packet's time is that of the first unit starting in it; a second one has none. Here the pictures are in the
+     * order they are shown, so it follows the one before; counted on in the units' order, a B picture's was too late
+     * and the next one's before it. */
+    const u64 pts = pic->token != NO_PTS ? pic->token : m->last_pts + m->ticks;
+    if (m->n.decoded++ && pts != m->last_pts + m->ticks) m->n.uneven++;
+    m->last_pts = pts;
     if (m->q_tail - m->q_head < PICTURES) {
         Picture* p = &m->q[m->q_tail++ % PICTURES];
         p->yuv = pic->yuv;
         p->w = pic->width;
         p->h = pic->height;
-        p->pts = pic->token;
+        p->pts = pts;
     } else {
         free(pic->yuv);
+        m->n.lost++;
     }
     ReleaseSRWLockExclusive(&m->lock);
 }
@@ -144,7 +152,7 @@ static void video_bytes(SailMovie* m, const u8* p, u32 n, int timed, u32 pts)
             m->au_pts = m->pes_pts;
             m->pes_pts_new = 0;
         } else {
-            m->au_pts += m->ticks;
+            m->au_pts = NO_PTS;
         }
         m->au_open = 1;
         memmove(m->ves, m->ves + at, m->ves_len - at);
@@ -390,6 +398,8 @@ void sail_movie_close(SailMovie* m)
         WakeAllConditionVariable(&m->wake);
         WaitForSingleObject(m->thread, INFINITE);
         CloseHandle(m->thread);
+        printf("[cellSail] movie closed: %u pictures decoded, %u shown, %u late, %u lost, %u uneven\n",
+               m->n.decoded, m->n.shown, m->n.late, m->n.lost, m->n.uneven);
     }
     drop_pictures(m);
     free(m->shown.yuv);
@@ -511,8 +521,10 @@ const u8* sail_movie_picture(SailMovie* m, u32* width, u32* height, u64* pts)
         while (m->q_head != m->q_tail && (!m->shown.yuv || m->q[m->q_head % PICTURES].pts <= now + m->ticks / 4)) {
             free(m->shown.yuv);
             m->shown = m->q[m->q_head++ % PICTURES];
+            m->n.late += got;
             got = 1;
         }
+        m->n.shown += got;
     }
     ReleaseSRWLockExclusive(&m->lock);
     if (!got) return NULL;
@@ -521,6 +533,13 @@ const u8* sail_movie_picture(SailMovie* m, u32* width, u32* height, u64* pts)
     *height = m->shown.h;
     *pts = m->shown.pts;
     return m->shown.yuv;
+}
+
+void sail_movie_counts(SailMovie* m, SailMovieCounts* out)
+{
+    AcquireSRWLockShared(&m->lock);
+    *out = m->n;
+    ReleaseSRWLockShared(&m->lock);
 }
 
 u64 sail_movie_played(SailMovie* m)
@@ -566,5 +585,6 @@ int  sail_movie_audio(SailMovie* m, int track, float* out, u64* pts) { (void)m; 
 const u8* sail_movie_picture(SailMovie* m, u32* w, u32* h, u64* pts) { (void)m; (void)w; (void)h; (void)pts; return NULL; }
 int  sail_movie_done(SailMovie* m) { (void)m; return 1; }
 u64  sail_movie_played(SailMovie* m) { (void)m; return 0; }
+void sail_movie_counts(SailMovie* m, SailMovieCounts* out) { (void)m; SailMovieCounts z = {0}; *out = z; }
 
 #endif

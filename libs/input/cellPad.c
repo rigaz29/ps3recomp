@@ -2193,9 +2193,11 @@ skip_inject: ;
      *   echo 0x4000 > pad.txt    # CROSS
      *   echo 0x0040 4 > pad.txt  # DOWN for 4 reports (menus auto-repeat a
      *                            # long hold; the default is 40)
+     *   echo 0 90 128 0 > pad.txt # the left stick up for 90 reports; a
+     *                            # mask in front holds buttons with it
      */
     { static int s_pf = -1; static char pf_path[512];
-      static unsigned held_mask = 0; static int held_n = 0;
+      static unsigned held_mask = 0; static int held_n = 0, held_lx = -1, held_ly = -1;
       if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                       s_pf = (e && *e) ? 1 : 0;
                       if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
@@ -2208,7 +2210,8 @@ skip_inject: ;
                       char* rest;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
                       int n = (int)strtol(rest, 0, 0);
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40;
+                      if (sscanf(buf, "%*s %*s %d %d", &held_lx, &held_ly) != 2) held_lx = held_ly = -1;
+                      if (m || held_lx >= 0) { held_mask = m; held_n = n > 0 ? n : 40;
                                printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
                   }
                   fclose(f);
@@ -2217,6 +2220,7 @@ skip_inject: ;
           }
           if (held_n > 0) {
               if (data->len > 0) held_n--;
+              if (held_lx >= 0) { hs->analog_lx = (u8)held_lx; hs->analog_ly = (u8)held_ly; }
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
               data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
       } }

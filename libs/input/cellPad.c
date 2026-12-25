@@ -2219,19 +2219,26 @@ skip_inject: ;
      * started -- which can leave the subject of the demo off-screen or too far
      * away to make out. Legit input simulation, same footing as YDKJ_INJECT_PAD. */
     { static int s_st = -1;
-      static unsigned char s_v[4] = {128,128,128,128};
       /* Optional 5th/6th fields: the seconds the hold starts and ends, so the menus
-       * before gameplay are not driven by it (PAD_STICK="128,0,128,128,300,320"). */
-      static double s_from = 0, s_until = 1e30; static unsigned long long s_t0 = 0;
+       * before gameplay are not driven by it (PAD_STICK="128,0,128,128,300,320").
+       * Several holds are parted by ';': there and back again. */
+      static struct { unsigned char v[4]; double from, until; } s_hold[16];
+      static unsigned long long s_t0 = 0;
       if (!s_t0) s_t0 = GetTickCount64();
-      if (s_st < 0) { const char* e = getenv("PAD_STICK");
-        s_st = e ? 1 : 0;
-        if (e) { int a=128,b=128,c=128,d=128;
-                 sscanf(e, "%d,%d,%d,%d,%lf,%lf", &a,&b,&c,&d,&s_from,&s_until);
-                 s_v[0]=(unsigned char)a; s_v[1]=(unsigned char)b;
-                 s_v[2]=(unsigned char)c; s_v[3]=(unsigned char)d; } }
-      if (s_st && pad_clock(s_t0) >= s_from && pad_clock(s_t0) < s_until) { hs->analog_lx = s_v[0]; hs->analog_ly = s_v[1];
-                  hs->analog_rx = s_v[2]; hs->analog_ry = s_v[3];
+      if (s_st < 0) {
+          s_st = 0;
+          for (const char* e = getenv("PAD_STICK"); e && *e && s_st < 16; s_st++) {
+              int v[4] = {128,128,128,128};
+              s_hold[s_st].until = 1e30;
+              sscanf(e, "%d,%d,%d,%d,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &s_hold[s_st].from, &s_hold[s_st].until);
+              for (int i = 0; i < 4; i++) s_hold[s_st].v[i] = (unsigned char)v[i];
+              e = strchr(e, ';');
+              if (e) e++;
+          } }
+      for (int i = 0; i < s_st; i++)
+          if (pad_clock(s_t0) >= s_hold[i].from && pad_clock(s_t0) < s_hold[i].until) {
+                  hs->analog_lx = s_hold[i].v[0]; hs->analog_ly = s_hold[i].v[1];
+                  hs->analog_rx = s_hold[i].v[2]; hs->analog_ry = s_hold[i].v[3];
                   hs->connected = 1; }
       /* PAD_SWEEP=<seconds per step>: walk the sticks through a fixed set of
        * deflections instead of holding one. Guessing a single stick position and

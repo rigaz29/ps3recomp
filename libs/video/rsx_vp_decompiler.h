@@ -62,6 +62,9 @@ void rsx_vp_set_branch_base(u32 start_slot);
  * program that rsx_vp_uses_branch_bits() must be keyed on them too. */
 void rsx_vp_set_branch_bits(u32 bits);
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes);
+/* 1: the outcome is not baked in but read as the program runs, from vp_branch (a uint in the place of vp_posscale.w,
+ * declared by the programs that test it), so one program does for every value of the bits. 0 by default. */
+void rsx_vp_set_branch_dynamic(int on);
 /* Which of the bits the program tests: only those tell its variants apart. */
 u32 rsx_vp_branch_bit_mask(const u8* ucode, u32 max_bytes);
 

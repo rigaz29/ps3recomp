@@ -9444,6 +9444,7 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
 }
 
 static void vp_edge_text(char* hlsl, size_t cap);
+static int vp_branch_dyn(void);
 
 /* Decompile the captured RSX vertex program to HLSL and build the VP PSO
  * (decompiled VS + atlas alpha-test PS). One-shot per program. */
@@ -9456,6 +9457,7 @@ static void compile_vp(void)
     static char hlsl[64 * 1024];
     extern void rsx_vp_set_branch_base(u32);
     rsx_vp_set_branch_base(0);      /* from slot 0, as below from the program's start */
+    vp_branch_dyn();
     int ni = rsx_vp_decompile(st->vp_ucode, st->vp_ucode_bytes, hlsl, sizeof hlsl);
     /* Does this VP read vp_c[0..3]? Gates the garbage-projection fallback:
      * programs keeping their MVP elsewhere (gcm/cube: c[256..259]) must not
@@ -9635,6 +9637,22 @@ static void vp_edge_text(char* hlsl, size_t cap)
     memcpy(at, add, sizeof add - 1);
 }
 
+/* The transform branch bits read as a program runs (rsx_vp_set_branch_dynamic): one program for every value of them, so
+ * all are known from the title's files and none is met first in play. Baked in, each set of lights was a program more
+ * and its draws waited for the compiler: 46 waits, 0.7 s, in the first 20 s of a level of Ghost of Sparta.
+ * VP_BRANCH_BAKED=1: baked in, as before. Before any text is made. */
+static int vp_branch_dyn(void)
+{
+    extern void rsx_vp_set_branch_dynamic(int);
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("VP_BRANCH_BAKED");
+        on = !(e && e[0] == '1');
+        rsx_vp_set_branch_dynamic(on);
+    }
+    return on;
+}
+
 static int vp_get_vs(const rsx_state* st)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
@@ -9677,7 +9695,7 @@ static int vp_get_vs(const rsx_state* st)
     extern void rsx_vp_set_branch_bits(u32);
     const u32 branch_mask = rsx_vp_branch_bit_mask(vuc, vlen);
     const u32 branch_bits = st->transform_branch_bits & branch_mask;
-    if (branch_mask) {
+    if (branch_mask && !vp_branch_dyn()) {
         hash = (hash ^ branch_bits) * 16777619u;
         hash ^= hash >> 15;
         if (!hash) hash = 1u;
@@ -10055,6 +10073,7 @@ int rsx_d3d12_precompile_vertex_programs(const uint8_t* const* ucode, const uint
     extern void rsx_vp_set_branch_base(u32);
     stats[0] = stats[1] = stats[2] = 0;
     if (rsx_d3d12_precompile_open(why, why_len) != 0) return -1;
+    vp_branch_dyn();
 
     /* The texts, on this thread (the decompiler's branch base is one for all):
      * each program's, at slot 0 as the title's draws had them, and its raw-fetch
@@ -14516,7 +14535,8 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     float* vpx = (float*)(dst + RSX_MAX_VERTEX_CONSTANTS * 16);
     const float* vs_ = st->viewport_scale;
     const float* vo_ = st->viewport_offset;
-    vpx[0] = vpx[1] = vpx[3] = 1.0f;
+    vpx[0] = vpx[1] = 1.0f;
+    { const u32 bits = vp_branch_dyn() ? st->transform_branch_bits : 0u; memcpy(&vpx[3], &bits, 4); }   /* vp_branch */
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
     /* A scale of 0 with an offset puts the whole draw at one depth: a sky at the far end (Chains of Olympus: its
      * dome is smaller than the level, and hid everybody beyond it). Both 0: never set. */

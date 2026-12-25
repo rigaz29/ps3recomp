@@ -2582,6 +2582,15 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
 void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_id)
 {
     if (!span || span > SPU_LS_SIZE || s_ovl_src_count >= SPU_OVL_SRC_MAX) return;
+    /* SPU_OVL_SKIP=<hex ea>[,...]|all: leave these regions out, so their code runs interpreted. A result that changes
+     * with it is a fault of the lifted code, one that does not is somewhere else. */
+    for (const char* e = getenv("SPU_OVL_SKIP"); e && *e; ) {
+        char* end;
+        if (!strncmp(e, "all", 3)) return;
+        if (strtoul(e, &end, 16) == content_ea && end != e) return;
+        if (*end != ',') break;
+        e = end + 1;
+    }
     spu_overlay_register_source(content_ea, image_id);
     s_ovl_src[s_ovl_src_count - 1].span = span;
 }

@@ -2510,6 +2510,9 @@ static ppu_fn ppu_lookup(uint32_t a)
     return nullptr;
 }
 
+/* The host code of a guest function, for a debugger's breakpoint on it; null when there is none. */
+extern "C" void* ppu_host_function(uint32_t a) { return (void*)ppu_lookup(a); }
+
 extern "C" uint32_t ppu_function_count(void) { return g_fn_count; }
 
 /* Correct native memmove override for the game's hand-optimized memmove at

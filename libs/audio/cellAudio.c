@@ -1844,6 +1844,16 @@ s32 cellAudioSetNotifyEventQueue(u64 key)
 
     mutex_lock(&s_audio_mutex);
 
+    /* One event a block for each queue, however it came to be registered. CreateNotifyEventQueue has done it already
+     * for its own, and a title that then calls this as well got two: God of War Origins Collection's movies took two
+     * blocks of sound for each one played, and ran at double speed. */
+    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
+        if (s_notify_queues[i].in_use && s_notify_queues[i].key == key) {
+            mutex_unlock(&s_audio_mutex);
+            return CELL_OK;
+        }
+    }
+
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
         if (!s_notify_queues[i].in_use) {
             s_notify_queues[i].in_use = 1;
@@ -1958,5 +1968,48 @@ s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream)
 {
     (void)iPersonalStream;
     printf("[cellAudio] UnsetPersonalDevice(stream=%d) - stub\n", iPersonalStream);
+    return CELL_OK;
+}
+
+/* ---------------------------------------------------------------------------
+ * Adding to a port's block
+ *
+ * cellAudioAddData(port, float* src, samples, volume): the port's own channels; Add2chData: a stereo source, to the
+ * first two; Add6chData(port, src, volume): a 5.1 source. 256 samples, added to the block after the one being played.
+ * `volume` is a float argument, which the table of handlers does not carry: runtime/ppu/ppu_sysprx.cpp passes it on.
+ * -----------------------------------------------------------------------*/
+s32 cellAudio_add(u32 portNum, u32 src_ea, u32 src_ch, float volume)
+{
+    if (!s_audio_initialized)
+        return CELL_AUDIO_ERROR_NOT_INIT;
+    if (portNum >= CELL_AUDIO_PORT_MAX || !src_ea)
+        return CELL_AUDIO_ERROR_PARAM;
+    mutex_lock(&s_audio_mutex);
+    AudioPortSlot* port = &s_ports[portNum];
+    if (!port->in_use || !port->buffer) {
+        mutex_unlock(&s_audio_mutex);
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN;
+    }
+    const u32 nch = (u32)port->param.nChannel;
+    if (!src_ch) src_ch = nch;
+    const u32 n = src_ch < nch ? src_ch : nch;
+    u32* dst = (u32*)port->buffer + (u32)((port->read_index + 1) % port->param.nBlock) * CELL_AUDIO_BLOCK_SAMPLES * nch;
+    const int fresh = audio_hold_max() > 0 && !audio_block_written((const float*)dst, nch);
+    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES; i++) {
+        for (u32 c = 0; c < nch; c++) {
+            u32 w = fresh ? 0 : dst[i * nch + c];
+            float a, b;
+            w = (w >> 24) | (w >> 8 & 0xFF00) | (w << 8 & 0xFF0000) | (w << 24);
+            memcpy(&a, &w, 4);
+            if (c < n) {
+                w = vm_read32(src_ea + (i * src_ch + c) * 4);
+                memcpy(&b, &w, 4);
+                a += b * volume;
+            }
+            memcpy(&w, &a, 4);
+            dst[i * nch + c] = (w >> 24) | (w >> 8 & 0xFF00) | (w << 8 & 0xFF0000) | (w << 24);
+        }
+    }
+    mutex_unlock(&s_audio_mutex);
     return CELL_OK;
 }

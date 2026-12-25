@@ -81,11 +81,33 @@ s32 cellSailPlayerCreate(const CellSailPlayerAttribute* attr,
 s32 cellSailPlayerDestroy(CellSailPlayerHandle handle);
 
 s32 cellSailPlayerBoot(CellSailPlayerHandle handle, u64 userParam);
-s32 cellSailPlayerOpenStream(CellSailPlayerHandle handle, const char* path);
-s32 cellSailPlayerCloseStream(CellSailPlayerHandle handle);
+s32 cellSailPlayerOpenStream(CellSailPlayerHandle handle, u64 userParam);
+s32 cellSailPlayerCloseStream(CellSailPlayerHandle handle, u64 userParam);
 
-s32 cellSailPlayerStart(CellSailPlayerHandle handle);
-s32 cellSailPlayerStop(CellSailPlayerHandle handle);
+s32 cellSailPlayerStart(CellSailPlayerHandle handle, u32 pCommand, u64 userParam);
+s32 cellSailPlayerStop(CellSailPlayerHandle handle, u64 userParam);
+s32 cellSailPlayerFinalize(CellSailPlayerHandle handle);
+s32 cellSailPlayerSetParameter(CellSailPlayerHandle handle, s32 parameterType, u64 param0, u64 param1);
+s32 cellSailPlayerSetPaused(CellSailPlayerHandle handle, s32 paused);
+
+s32 cellSailFutureInitialize(u32 pSelf);
+s32 cellSailFutureFinalize(u32 pSelf);
+s32 cellSailFutureReset(u32 pSelf, s32 wait);
+s32 cellSailFutureSet(u32 pSelf, s32 result);
+s32 cellSailFutureGet(u32 pSelf, u64 timeout, u32 pResult);
+s32 cellSailFutureIsDone(u32 pSelf, u32 pResult);
+
+s32 cellSailSoundAdapterFinalize(u32 pSelf);
+s32 cellSailSoundAdapterSetPreferredFormat(u32 pSelf, u32 pFormat);
+s32 cellSailSoundAdapterGetFormat(u32 pSelf, u32 pFormat);
+s32 cellSailSoundAdapterGetFrame(u32 pSelf, u32 samples, u32 pInfo);
+s32 cellSailSoundAdapterUpdateAvSync(u32 pSelf, u32 tag, u64 time);
+s32 cellSailSoundAdapterPtsToTimePosition(u32 pSelf, u64 pts, u32 pTime);
+s32 cellSailGraphicsAdapterFinalize(u32 pSelf);
+s32 cellSailGraphicsAdapterGetFormat(u32 pSelf, u32 pFormat);
+s32 cellSailGraphicsAdapterGetFrame(u32 pSelf, u32 pInfo);
+s32 cellSailGraphicsAdapterUpdateAvSync(u32 pSelf, u32 tag, u64 time);
+s32 cellSailGraphicsAdapterPtsToTimePosition(u32 pSelf, u64 pts, u32 pTime);
 s32 cellSailPlayerPause(CellSailPlayerHandle handle);
 
 s32 cellSailPlayerGetState(CellSailPlayerHandle handle, s32* state);
@@ -143,7 +165,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
                               u32 pUserParam, u32 pAttribute, u32 pResource);
 s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg);
 s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
-                                     CellSailMemAllocatorFuncs* pFuncs);
+                                     CellSailMemAllocatorFuncs* pFuncs, u32 pArg);
 
 #ifdef __cplusplus
 }

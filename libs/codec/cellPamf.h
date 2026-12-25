@@ -116,6 +116,8 @@ typedef struct CellPamfStreamInfo {
 /* Reader lifecycle */
 s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
                               u32 pamfSize, u32 attribute);
+/* Host side: cellSail.c */
+void cellPamf_reader_times(u32 reader_ea, u64 start, u64 end);
 s32 cellPamfReaderGetPresentationStartTime(CellPamfReader* reader, u64* startTime);
 s32 cellPamfReaderGetPresentationEndTime(CellPamfReader* reader, u64* endTime);
 u32 cellPamfReaderGetMuxRateBound(CellPamfReader* reader);

@@ -18536,8 +18536,14 @@ static void rf_prepass(u32 from, u32 to)
                 if (crt >= 0) {
                     dr->tex_rt[_u] = crt;
                     dr->tex_ds[_u] = ds;
+                    /* The title says which byte of the word it wants where. God
+                     * of War: Origins Collection has the stencil in alpha
+                     * (0xAA93), and what is marked there glows more: with the
+                     * depth's top byte in its place, everything did. */
                     srv_write(wslot, s_d3d.off_rt[crt].res, (DXGI_FORMAT)s_d3d.off_rt[crt].dxgi,
-                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                              (dr->tex[_u].fmt & 0x9F) == 0x85
+                                  ? rsx_remap_to_d3d(dr->tex[_u].ctrl1, 0x85)
+                                  : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
                     continue;
                 }
             }

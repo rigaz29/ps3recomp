@@ -300,6 +300,8 @@ void cellGcmSetUserHandler(CellGcmUserHandler handler);
 
 /* NID: 0x21AC3697 */
 u64 cellGcmGetLastFlipTime(void);
+u64 cellGcmGetLastSecondVTime(void);
+s32 _cellGcmFunc15(u32 context);
 
 /* Address translation / IO mapping */
 
@@ -417,7 +419,7 @@ CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
 CellGcmDisplayInfo* cellGcmGetDisplayInfo(u32 index);
 
 /* Default FIFO mode / command buffer */
-void cellGcmInitDefaultFifoMode(s32 mode);
+s32 cellGcmInitDefaultFifoMode(s32 mode);
 void cellGcmSetDefaultCommandBuffer(void);
 
 /* Debug dump (no-op) */

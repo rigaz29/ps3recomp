@@ -71,6 +71,7 @@ extern "C" {
 #define CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT (s32)(CELL_ERROR_BASE_VIDEO | 0x06)
 #define CELL_VIDEO_OUT_ERROR_UNSUPPORTED_DISPLAY_MODE (s32)(CELL_ERROR_BASE_VIDEO | 0x07)
 #define CELL_VIDEO_OUT_ERROR_CONDITION_BUSY (s32)(CELL_ERROR_BASE_VIDEO | 0x08)
+#define CELL_VIDEO_OUT_ERROR_VALUE_IS_NOT_SET (s32)0x8002B228
 
 /* ---------------------------------------------------------------------------
  * Structures
@@ -153,6 +154,7 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
                                CellVideoOutDeviceInfo* info);
 
 s32 cellVideoOutGetNumberOfDevice(u32 videoOut);
+s32 cellVideoOutGetScreenSize(u32 videoOut, u32 screenSize);
 
 #ifdef __cplusplus
 }

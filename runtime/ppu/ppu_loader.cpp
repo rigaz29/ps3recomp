@@ -1592,6 +1592,9 @@ extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
 extern "C" uint32_t g_null_sweep_hi = 0;   /* 0 = not sweeping */
 static uint32_t g_null_sweep_last = 0;
 static unsigned g_null_sweep_tid = 0;
+/* The port's own look at the first store into the null page, on the thread that made it. */
+extern "C" void (*g_ppu_null_store_hook)(const ppu_context*) = nullptr;
+
 static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
 {
     static int en = -1;
@@ -1621,7 +1624,8 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
        * the dump on it and shows nothing for the runaway memset that follows. */
       { static uint32_t last_fn = 0; uint32_t fn = ppu_prof_resolve_host(ra);
         if (i < NW_MAX && fn != last_fn && g_active_ctx) {
-            last_fn = fn; ppu_dump_guest_stack(g_active_ctx, "nw"); } }
+            last_fn = fn; ppu_dump_guest_stack(g_active_ctx, "nw");
+            if (g_ppu_null_store_hook) g_ppu_null_store_hook(g_active_ctx); } }
       if (i <= NW_MAX) fflush(stderr); }
     return 1;
 }

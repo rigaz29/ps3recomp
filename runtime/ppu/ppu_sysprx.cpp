@@ -531,6 +531,21 @@ static void sys_mmapper_allocate_memory_from_container(ppu_context* ctx)
 
 /* A handful of CRT helpers the early boot tends to hit; accept and continue. */
 static void crt_ok(ppu_context* ctx) { ctx->gpr[3] = 0; }
+
+/* Their volume is a float argument, in f1 (libs/audio/cellAudio.c). */
+extern "C" int32_t cellAudio_add(uint32_t port, uint32_t src_ea, uint32_t src_ch, float volume);
+static void audio_add_data(ppu_context* ctx)
+{
+    ctx->gpr[3] = (uint64_t)(int64_t)cellAudio_add((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], 0, (float)ctx->fpr[1]);
+}
+static void audio_add_2ch(ppu_context* ctx)
+{
+    ctx->gpr[3] = (uint64_t)(int64_t)cellAudio_add((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], 2, (float)ctx->fpr[1]);
+}
+static void audio_add_6ch(ppu_context* ctx)
+{
+    ctx->gpr[3] = (uint64_t)(int64_t)cellAudio_add((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], 6, (float)ctx->fpr[1]);
+}
 static void sys_lwmutex_destroy_counted(ppu_context* ctx)
 {
     { static long long _n=0; _n++;
@@ -1035,4 +1050,7 @@ extern "C" void ppu_sysprx_register(void)
     ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_map_memory"),     "sys_mmapper_map_memory",     crt_ok);
     ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_unmap_memory"),   "sys_mmapper_unmap_memory",   crt_ok);
     ps3_hle_register_ctx(ps3_compute_nid("sys_mmapper_free_memory"),    "sys_mmapper_free_memory",    crt_ok);
+    ps3_hle_register_ctx(ps3_compute_nid("cellAudioAddData"), "cellAudioAddData", audio_add_data);
+    ps3_hle_register_ctx(ps3_compute_nid("cellAudioAdd2chData"), "cellAudioAdd2chData", audio_add_2ch);
+    ps3_hle_register_ctx(ps3_compute_nid("cellAudioAdd6chData"), "cellAudioAdd6chData", audio_add_6ch);
 }

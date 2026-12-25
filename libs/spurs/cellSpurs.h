@@ -210,6 +210,7 @@ s32 cellSpursAttributeInitialize(CellSpursAttribute* attr, s32 nSpus,
                                  u8 exitIfNoWork);
 s32 cellSpursAttributeSetNamePrefix(CellSpursAttribute* attr,
                                     const char* prefix, u32 size);
+s32 cellSpursAttributeSetMemoryContainerForSpuThread(CellSpursAttribute* attr, u32 container);
 s32 cellSpursAttributeSetSpuThreadGroupType(CellSpursAttribute* attr,
                                             s32 type);
 s32 cellSpursAttributeEnableSpuPrintfIfAvailable(CellSpursAttribute* attr);

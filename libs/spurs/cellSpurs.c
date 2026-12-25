@@ -884,6 +884,13 @@ s32 _cellSpursAttributeInitialize(CellSpursAttribute* attr, u32 revision,
                                         ppuPriority, exitIfNoWork);
 }
 
+/* Which memory the SPU threads' own pages are charged to. Guest memory is not accounted for by container here. */
+s32 cellSpursAttributeSetMemoryContainerForSpuThread(CellSpursAttribute* attr, u32 container)
+{
+    (void)container;
+    return attr ? CELL_OK : CELL_SPURS_CORE_ERROR_NULL_POINTER;
+}
+
 s32 cellSpursAttributeSetNamePrefix(CellSpursAttribute* attr,
                                     const char* prefix, u32 size)
 {

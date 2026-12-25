@@ -168,6 +168,7 @@ s32   _sys_heap_free(sys_heap_t heap, void* ptr);
  * -----------------------------------------------------------------------*/
 
 s32 sys_prx_exitspawn_with_level(void);
+s32 sys_prx_register_library(u32 library);
 s32 sys_prx_get_module_id_by_name(const char* name, u64 flags, u32* id);
 
 /* ---------------------------------------------------------------------------

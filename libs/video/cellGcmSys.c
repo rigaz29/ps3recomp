@@ -1458,7 +1458,8 @@ void ppu_gcm_pump(void)
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
-void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+static u64 s_last_second_v_time;
+void cellGcmTickVBlank(void) { s_vblank_count++; s_last_second_v_time = get_timestamp_ns(); GCM_PENDING_SET(1); }
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -4492,6 +4493,19 @@ u64 cellGcmGetLastFlipTime(void)
     return s_last_flip_time;
 }
 
+/* The last second-V interrupt's time, on the clock cellGcmGetLastFlipTime is on. The interrupt is the vblank's here. */
+u64 cellGcmGetLastSecondVTime(void)
+{
+    return s_last_second_v_time;
+}
+
+/* libgcm's own, exported without a name; it takes a command context. Nothing to do for it here. */
+s32 _cellGcmFunc15(u32 context)
+{
+    (void)context;
+    return CELL_OK;
+}
+
 /* ---------------------------------------------------------------------------
  * Address translation / IO mapping
  * -----------------------------------------------------------------------*/
@@ -5377,10 +5391,11 @@ CellGcmDisplayInfo* cellGcmGetDisplayInfo(u32 index)
 }
 
 /* Set default FIFO mode (before init) */
-void cellGcmInitDefaultFifoMode(s32 mode)
+s32 cellGcmInitDefaultFifoMode(s32 mode)
 {
     printf("[cellGcmSys] InitDefaultFifoMode(mode=%d)\n", mode);
     s_default_fifo_mode = mode;
+    return CELL_OK;   /* a title that finds anything else here skips cellGcmInit */
 }
 
 /* Set command buffer to defaults (reset put/get pointers) */

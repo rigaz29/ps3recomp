@@ -1151,6 +1151,15 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
             return CELL_SAVEDATA_ERROR_NODATA;
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
+    /* OK_LAST ends the call here without an error; OK_LAST_NOCONFIRM is not a stat callback's to give, and the system
+     * refuses it ("savedata parameter error : 22"). God of War: Chains of Olympus answers a missing profile with it
+     * and takes the failure as "no profile, keep the defaults". Told CELL_OK, it read its empty buffer as a profile:
+     * sound and music volume 0, silence from then on, and the zeros went into the profile it saved. */
+    if (cbResult.result > CELL_SAVEDATA_CBRESULT_OK_LAST) {
+        printf("[cellSaveData] stat callback result %d is not valid there: ERROR_PARAM\n", cbResult.result);
+        free(fileList);
+        return CELL_SAVEDATA_ERROR_PARAM;
+    }
 
     /* The title goes ahead with the save: keep a copy of what it replaces. */
     if (is_save && !is_new) save_backup(save_path, dirName);

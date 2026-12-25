@@ -62,6 +62,8 @@ void rsx_vp_set_branch_base(u32 start_slot);
  * program that rsx_vp_uses_branch_bits() must be keyed on them too. */
 void rsx_vp_set_branch_bits(u32 bits);
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes);
+/* Which of the bits the program tests: only those tell its variants apart. */
+u32 rsx_vp_branch_bit_mask(const u8* ucode, u32 max_bytes);
 
 /* Bit N in vtex_mask declares NV40 2D vertex-texture unit N at t(16+N),
  * sampler sN, and turns TXL for that unit into SampleLevel(..., LOD 0).

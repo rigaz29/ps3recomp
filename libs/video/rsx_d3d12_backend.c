@@ -9300,13 +9300,13 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                         r->sc_x, r->sc_y, r->sc_w, r->sc_h);
             else {
                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
-                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX\n",
+                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX cull=%u\n",
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend,
                         (r->fp_ctrl & FP_CTRL_SRGB_OUT) ? 1 : 0, r->blend_key,
                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw, r->surf_a,
-                        r->sc_x, r->sc_y, r->sc_w, r->sc_h, r->zeta_off, (unsigned long long)r->zs_key);
+                        r->sc_x, r->sc_y, r->sc_w, r->sc_h, r->zeta_off, (unsigned long long)r->zs_key, r->cull);
                 if (r->dbt) {
                     float lo, hi;
                     memcpy(&lo, &r->dbt_min, sizeof lo); memcpy(&hi, &r->dbt_max, sizeof hi);
@@ -9671,6 +9671,17 @@ static int vp_get_vs(const rsx_state* st)
       const u32 instrs = rsx_vp_program_size_instrs(vuc, vlen);
       if (instrs) vlen = instrs * 16u; }
     u32 hash = vp_hash_ucode(vuc, vlen);
+    /* BRB and CLB test SET_TRANSFORM_BRANCH_BITS, and the decompiled text has their outcome in it: a shader for each
+     * value of the bits the program tests (God of War Origins Collection: which lights are on, and what kind). */
+    extern u32 rsx_vp_branch_bit_mask(const u8*, u32);
+    extern void rsx_vp_set_branch_bits(u32);
+    const u32 branch_mask = rsx_vp_branch_bit_mask(vuc, vlen);
+    const u32 branch_bits = st->transform_branch_bits & branch_mask;
+    if (branch_mask) {
+        hash = (hash ^ branch_bits) * 16777619u;
+        hash ^= hash >> 15;
+        if (!hash) hash = 1u;
+    }
     ((rsx_state*)st)->vp_dirty = 0;
     memo_st = st; memo_hash = hash; memo_idx = -1;
     for (int i = 0; i < s_d3d.vp_vs_n; i++)
@@ -9685,6 +9696,7 @@ static int vp_get_vs(const rsx_state* st)
       static int base0 = -1;
       if (base0 < 0) base0 = getenv("VP_BRANCH_BASE0") ? 1 : 0;
       rsx_vp_set_branch_base(base0 ? 0u : vstart / 16u); }
+    rsx_vp_set_branch_bits(branch_bits);
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
     if (ni <= 0) return -1;
     if (getenv("VP_DUMP")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
@@ -14506,7 +14518,9 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     const float* vo_ = st->viewport_offset;
     vpx[0] = vpx[1] = vpx[3] = 1.0f;
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
-    if (vs_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }
+    /* A scale of 0 with an offset puts the whole draw at one depth: a sky at the far end (Chains of Olympus: its
+     * dome is smaller than the level, and hid everybody beyond it). Both 0: never set. */
+    if (vs_[2] != 0.0f || vo_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }
     else                { vpx[2] = 1.0f;   vpx[6] = 0.0f;   }
     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
@@ -21863,6 +21877,24 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     return count;
 }
 
+/* Where the strip or fan a batch belongs to began. A DRAW_ARRAYS or DRAW_INDEX_ARRAY entry holds 256 vertices at
+ * most, and the RSX goes on with the same primitive through every entry of one BEGIN/END. libgcm sends the odd
+ * remainder first, so a batch taken as a strip of its own had its winding the wrong way round as often as not, and
+ * lost the two triangles across each join (God of War Origins Collection: holes in every character). */
+static u32 strip_origin(const rsx_state* state, u32 first, u32 count, int fan, int indexed)
+{
+    static struct { const rsx_state* st; u32 epoch, origin, end; int kind; } s;
+    const int kind = fan * 2 + indexed;
+    if (s.st != state || s.epoch != state->begin_epoch || s.kind != kind || s.end != first) {
+        s.st = state;
+        s.epoch = state->begin_epoch;
+        s.kind = kind;
+        s.origin = first;
+    }
+    s.end = first + count;
+    return s.origin;
+}
+
 /* Non-indexed TRIANGLE_STRIP (fan=0) / TRIANGLE_FAN (fan=1) through the VP
  * path, expanded to a triangle list. LBP's Bink movie draws its YUV quad as a
  * non-indexed 4-vertex strip (prim 6); without this it fell to the fixed-
@@ -21873,15 +21905,19 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
-    if (count < 3) return 0;
-    u32 tris = count - 2;
+    const u32 origin = strip_origin(state, first, count, fan, 0);
+    const u32 had = first - origin, total = had + count;   /* vertices of it before this batch, and with it */
+    if (total < 3) return 0;
+    const u32 t0 = had > 2 ? had - 2 : 0;
+    u32 tris = total - 2;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (tris * 3 > maxv) tris = maxv / 3;
+    if ((tris - t0) * 3 > maxv) tris = t0 + maxv / 3;
+    first = origin;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
-    for (u32 t = 0; t < tris; t++) {
+    for (u32 t = t0; t < tris; t++) {
         u32 i0 = fan ? 0 : t;
         /* strip winding alternates per triangle to keep facing consistent */
         u32 i1 = t + 1, i2 = t + 2;
@@ -22839,15 +22875,19 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     extern uint8_t* vm_base;
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
-    if (count < 3) return 0;
-    u32 tris = count - 2;
+    const u32 origin = strip_origin(state, first, count, fan, 1);
+    const u32 had = first - origin, total = had + count;   /* vertices of it before this batch, and with it */
+    if (total < 3) return 0;
+    const u32 t0 = had > 2 ? had - 2 : 0;
+    u32 tris = total - 2;
     u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (tris * 3 > maxv) tris = maxv / 3;
+    if ((tris - t0) * 3 > maxv) tris = t0 + maxv / 3;
+    first = origin;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
-    for (u32 t = 0; t < tris; t++) {
+    for (u32 t = t0; t < tris; t++) {
         u32 i0 = fan ? 0 : t;
         u32 i1 = t + 1, i2 = t + 2;
         if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }

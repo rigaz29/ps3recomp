@@ -153,6 +153,19 @@ int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes)
     return 0;
 }
 
+u32 rsx_vp_branch_bit_mask(const u8* ucode, u32 max_bytes)
+{
+    u32 mask = 0;
+    if (!ucode) return 0;
+    for (u32 off = 0; off + 16 <= max_bytes; off += 16) {
+        const u32 sca_op = (rd_le(ucode + off + 4) >> 27) & 0x1Fu;
+        const u32 d3 = rd_le(ucode + off + 12);
+        if (sca_op == 0x11 || sca_op == 0x12) mask |= 1u << ((d3 >> 23) & 0x1Fu);
+        if (d3 & 1u) break;                               /* D3.end */
+    }
+    return mask;
+}
+
 /* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
 static int vp_is_flow(u32 sca_op)
 {

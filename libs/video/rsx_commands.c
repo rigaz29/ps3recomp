@@ -119,8 +119,8 @@ void rsx_state_init(rsx_state* state)
     state->depth_mask = 1;
 
     /* Default cull */
-    state->cull_face = 1; /* BACK */
-    state->front_face = 0; /* CW */
+    state->cull_face = 0x0405;  /* BACK */
+    state->front_face = 0x0901; /* CCW, as libgcm leaves it: a title may never set it (God of War Origins Collection) */
 
     /* Colour target A, as libgcm sets up. With 0 (NONE) a title that never
      * writes the register would look like it draws depth only. */
@@ -956,7 +956,10 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         return 0;
     }
     if (method == NV4097_SET_TRANSFORM_BRANCH_BITS) {
-        state->transform_branch_bits = data;
+        if (state->transform_branch_bits != data) {
+            state->transform_branch_bits = data;
+            state->vp_dirty = 1;   /* the bits choose the program's variant */
+        }
         return 0;
     }
     if (method == NV4097_INVALIDATE_L2) {

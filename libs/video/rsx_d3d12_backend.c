@@ -323,6 +323,7 @@ typedef struct {
      * clip and SET_SURFACE_FORMAT, for the write-back at the batch's end. */
     u32   mwb_off, mwb_pitch, mwb_w, mwb_h, mwb_fmt;
     u8    wide_cam;     /* display.ultrawide: draws the scene through the title's camera */
+    u8    wide_flat;    /* and what is flat over it, in the 16:9 in the middle (rsx_d3d12_backend_flat_register) */
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -488,6 +489,13 @@ static int s_wide_3d;                   /* recording: this frame has drawn a sce
 static int s_wide_3d_n;                 /* recording: its draws through the camera so far */
 static int s_wide_scene;                /* replay: the same, the draws through the camera */
 static int s_wide_flip = -1;            /* replay: the last flip's frame drew a scene (1), not (0); -1 no flip yet */
+/* A title whose 2D has a matrix of its own instead (rsx_d3d12_backend_flat_register): the vertex constant it starts at. What
+ * is drawn through it over a scene is brought into the 16:9 in the middle, and a frame without a scene, whose 2D cannot be
+ * known for that before it ends, is drawn over the whole width and brought there whole (post_final). */
+static int s_flat_reg = -1;
+static int s_flat_local = -1;                       /* and each piece's own matrix, before it */
+static u32 s_rec_first, s_rec_count, s_rec_indexed; /* recording: the draw's vertices */
+static int flat_span(const rsx_state* st, const float* c);
 /* How many draws through the camera into a target the size of the display, other than the display, make a scene. Play
  * draws its world there, a thousand draws and more; the pause menu draws only its backdrop there, a mesh made to fill a
  * 16:9 view, with a few, over the last frame of play left in that target, and its item's model on the display itself:
@@ -622,6 +630,7 @@ typedef struct {
     ID3DBlob* vs;
     int uses_c03;
     int uses_cam;           /* reads the title's camera (rsx_d3d12_backend_camera_register) */
+    int uses_flat;          /* reads its flat matrix (rsx_d3d12_backend_flat_register) */
     int uses_prev;          /* and last frame's: it draws what moves */
     char* hlsl;             /* the decompiled source, for vp_vs_raw */
     ID3DBlob* vs_raw;       /* raw-fetch variant, compiled on first use */
@@ -1234,6 +1243,12 @@ void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr)
     s_fg.cam_reg = reg;
     s_fg.prev_reg = prev_reg;
     s_fg.prev_attr = prev_attr;
+}
+
+void rsx_d3d12_backend_flat_register(int reg, int local_reg)
+{
+    s_flat_reg = reg;
+    s_flat_local = local_reg;
 }
 
 static void fg_start(void)
@@ -8209,7 +8224,7 @@ static int pf_init(void)
         "}\n";
     static const char ps[] =
         "Texture2D<float4> src : register(t0);\n"
-        "cbuffer C : register(b0) { float sharp; float deband; float thr; float range; };\n"
+        "cbuffer C : register(b0) { float sharp; float deband; float thr; float range; float wide; };\n"
         "static int2 sz;\n"
         "float3 L(int2 q) { return src.Load(int3(clamp(q, int2(0, 0), sz - 1), 0)).rgb; }\n"
         "float ign(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }\n"
@@ -8218,6 +8233,17 @@ static int pf_init(void)
         "    src.GetDimensions(w, h);\n"
         "    sz = int2(w, h);\n"
         "    int2 q = int2(pos.xy);\n"
+        "    if (wide > 1.0) {\n"   /* the whole picture into the middle: each pixel the mean of what it covers */
+        "        float x = (pos.x - 0.5 * w) * wide + 0.5 * w, x0 = x - 0.5 * wide, x1 = x + 0.5 * wide, sum = 0.0;\n"
+        "        if (x < 0.0 || x > w) return float4(0, 0, 0, 1);\n"
+        "        float3 m = 0;\n"
+        "        for (int i = int(floor(x0)); i < int(ceil(x1)); i++) {\n"
+        "            float k = min(x1, i + 1.0) - max(x0, float(i));\n"
+        "            m += k * L(int2(i, q.y));\n"
+        "            sum += k;\n"
+        "        }\n"
+        "        return float4(m / sum, 1);\n"
+        "    }\n"
         "    float4 e4 = src.Load(int3(q, 0));\n"
         "    float3 e = e4.rgb, o = e;\n"
         "    if (sharp > 0.0) {\n"
@@ -8258,7 +8284,7 @@ static int pf_init(void)
     rp[0].DescriptorTable.pDescriptorRanges = &rg;
     rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rp[1].Constants.Num32BitValues = 4;
+    rp[1].Constants.Num32BitValues = 5;
     rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rd = {0};
     rd.NumParameters = 2; rd.pParameters = rp;
@@ -8296,12 +8322,13 @@ static int pf_init(void)
 }
 
 /* The last pass on bb (R8G8B8A8, in RENDER_TARGET, the swap chain's size): its copy into s_pf_tmp, then through the
- * pass back into it. sharpened: the scaling sharpened the picture itself (FSR 1's RCAS, FSR's upscaler). */
-static void post_final(ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE bb_rtv, int sharpened)
+ * pass back into it. sharpened: the scaling sharpened the picture itself (FSR 1's RCAS, FSR's upscaler). middle: a
+ * picture without a scene over an ultrawide screen (s_flat_reg), brought into its 16:9 and nothing else done to it. */
+static void post_final(ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE bb_rtv, int sharpened, int middle)
 {
     const float cas = sharpened ? 0.0f : s_cas;
-    if (!s_deband && cas <= 0.0f) return;
-    if (s_fg_mode) {   /* frame generation finds the HUD by what differs from the picture without it: none of this */
+    if (!s_deband && cas <= 0.0f && !middle) return;
+    if (s_fg_mode && !middle) {   /* frame generation finds the HUD by what differs from the picture without it: none of this */
         static int said;
         if (!said++) printf("[D3D12] last pass (deband, CAS): off with frame generation%c", 10);
         return;
@@ -8340,8 +8367,9 @@ static void post_final(ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE bb_rtv, i
     D3D12_GPU_DESCRIPTOR_HANDLE g;
     s_pf_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_pf_srv, &g);
     cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, g);
-    const float k[4] = { cas, s_deband ? 1.0f : 0.0f, 1.5f / 255.0f, 16.0f * (float)s_d3d.bb_h / 1080.0f };
-    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 4, k, 0);
+    const float k[5] = { cas, s_deband ? 1.0f : 0.0f, 1.5f / 255.0f, 16.0f * (float)s_d3d.bb_h / 1080.0f,
+                         middle ? s_wide : 0.0f };
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 5, k, 0);
     cl->lpVtbl->SetPipelineState(cl, s_pf_pso);
     cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
@@ -8362,8 +8390,10 @@ static void present_to_backbuffer(u32 fi)
 
     /* No scene: a menu, or the pause menu's backdrop. Its frame's own count, from its flip (a menu can take more than one
      * batch to a present, and the batches' counts would add up), else this present's batches'. */
-    const int wide_scene = s_wide_flip >= 0 ? s_wide_flip : s_wide_scene >= WIDE_SCENE_MIN;
-    if (s_wide != 1.0f && !wide_scene) {
+    static int wide_last;   /* a present with nothing new to show: the frame before again */
+    const int wide_scene = s_wide_flip >= 0 ? s_wide_flip : s_d3d.draw_count ? s_wide_scene >= WIDE_SCENE_MIN : wide_last;
+    wide_last = wide_scene;
+    if (s_wide != 1.0f && !wide_scene && s_flat_reg < 0) {
         const LONG side = (LONG)(((float)s_d3d.pw - (float)s_d3d.pw / s_wide) * 0.5f);
         const D3D12_RECT bars[2] = { { 0, 0, side, (LONG)s_d3d.ph },
                                      { (LONG)s_d3d.pw - side, 0, (LONG)s_d3d.pw, (LONG)s_d3d.ph } };
@@ -8390,7 +8420,7 @@ static void present_to_backbuffer(u32 fi)
 #ifdef PS3RECOMP_DLSS
         if (up && s_up.dlss) sharpened = 0;
 #endif
-        post_final(bb, bb_rtv, sharpened);
+        post_final(bb, bb_rtv, sharpened, s_wide != 1.0f && !wide_scene && s_flat_reg >= 0);
     }
     ov_draw(fi, bb_rtv);
     menu_draw(fi, bb_rtv);
@@ -9914,6 +9944,8 @@ static int vp_get_vs(const rsx_state* st)
     { char k[24];
       snprintf(k, sizeof k, "vp_c[%d]", s_fg.cam_reg);
       s_d3d.vp_vs[slot].uses_cam = s_fg.cam_reg >= 0 && strstr(hlsl, k) != NULL;
+      snprintf(k, sizeof k, "vp_c[%d]", s_flat_reg);
+      s_d3d.vp_vs[slot].uses_flat = s_flat_reg >= 0 && !s_d3d.vp_vs[slot].uses_cam && strstr(hlsl, k) != NULL;
       snprintf(k, sizeof k, "vp_c[%d]", s_fg.prev_reg);
       s_d3d.vp_vs[slot].uses_prev = s_fg.prev_reg >= 0 && strstr(hlsl, k) != NULL; }
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
@@ -14687,13 +14719,31 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
                 if (++s_wide_3d_n >= WIDE_SCENE_MIN) s_wide_3d = 1;
             }
         }
-        if (s_wide_3d && (dr->rt_off & DISP_RT_TAG)) vpx[7] = 1.0f / s_wide;   /* over a scene: see "the screen's edges" */
+        if (s_flat_reg >= 0) {
+            const float* m = c + s_flat_reg * 4;
+            if (s_wide_3d && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n &&
+                s_d3d.vp_vs[vs_idx].uses_flat && m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f) {
+                /* A fade or a cutscene's bars, from edge to edge, stay as wide as the screen. Half a frame around the picture
+                 * goes out to the screen's edge from its middle ("the screen's edges"): a logo and a meter that end on the
+                 * 16:9's were pulled out too when all did. And what lies outside the 16:9 was never seen: black pillars both
+                 * games draw there covered the sides. */
+                const int span = flat_span(st, c);
+                if (span != 2) {
+                    vpx[0] /= s_wide;
+                    vpx[4] /= s_wide;
+                }
+                if (span == 1) vpx[7] = 1.0f / s_wide;
+                else if (span < 0) vpx[0] = vpx[1] = 0.0f;
+                dr->wide_flat = 1;
+            }
+        } else if (s_wide_3d && (dr->rt_off & DISP_RT_TAG)) vpx[7] = 1.0f / s_wide;   /* over a scene: the same */
         /* A picture in main memory at the display's size, drawn on the display through no camera: the title's studio
          * logos and notices, made for 16:9 and drawn over the whole screen. Its edges come in to the 16:9's. Not a copy
          * of the display the title made itself (a blit snapshot, "Blit snapshots"): that is the picture as drawn here,
          * at the screen's width -- the frame through MLAA's order, the title screen, a tutorial's frozen frame (issue
          * #48: squeezed into the 16:9 since 0.3.1 kept MLAA's order, its sides the edges stretched). */
-        if ((dr->rt_off & DISP_RT_TAG) && !(vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) &&
+        if (s_flat_reg < 0 && (dr->rt_off & DISP_RT_TAG) &&
+            !(vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) &&
             dr->tex[0].off && dr->tex[0].off < 0xC0000000u && dr->tex[0].w == s_d3d.width && dr->tex[0].h == s_d3d.height &&
             !wide_is_snapshot(dr->tex[0].off, dr->tex[0].w, dr->tex[0].h))
             vpx[7] = -1.0f / s_wide;
@@ -19410,6 +19460,11 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                           if (dsc.right < dsc.left) dsc.right = dsc.left;
                           if (dsc.bottom < dsc.top) dsc.bottom = dsc.top;
                       } }
+                    if (dr->wide_flat) {   /* what it cuts is in the middle; at the picture's edge it cuts nothing */
+                        const float mid = tw * 0.5f;
+                        if (dsc.left > 0) dsc.left = (LONG)floorf(mid + ((float)dsc.left - mid) / s_wide);
+                        if ((float)dsc.right < tw) dsc.right = (LONG)ceilf(mid + ((float)dsc.right - mid) / s_wide);
+                    }
                     dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
                     dvp_w = dvp.Width;    dvp_h = dvp.Height;
                     { float rx, ry;
@@ -23071,6 +23126,25 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     return o;
 }
 
+/* The flat draw being recorded (c the vertex constants): 2 when it reaches from edge to edge of the 16:9, 1 from one to its
+ * middle, -1 when all of it is outside, else 0. */
+static int flat_span(const rsx_state* st, const float* c)
+{
+    const float *m = c + s_flat_reg * 4, *l = s_flat_local >= 0 ? c + s_flat_local * 4 : NULL;
+    float lo = 1e9f, hi = -1e9f;
+    for (u32 i = 0; st && i < s_rec_count && i < 256; i++) {
+        float v[4];
+        rsx_fetch_attrib(st, 0, s_rec_indexed ? read_guest_index(st, s_rec_first + i) : s_rec_first + i, v);
+        const float x = l ? v[0] * l[0] + v[1] * l[4] + v[2] * l[8] + v[3] * l[12] : v[0];
+        const float n = x * m[0] + m[12];
+        if (n < lo) lo = n;
+        if (n > hi) hi = n;
+    }
+    if (hi <= -0.999f || lo >= 0.999f) return -1;
+    if (lo < -0.995f && hi > 0.995f) return 2;
+    return (lo < -0.995f && fabsf(hi) < 0.02f) || (hi > 0.995f && fabsf(lo) < 0.02f);
+}
+
 /* DBT_VTX=<n>: the first n draws with the depth bounds test on (God of War:
  * Ascension's screen mask passes): primitive, vertex range, viewport, scissor and
  * the first four values of attribute 0 as the guest wrote them. A diagnostic. */
@@ -23177,6 +23251,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
     }
     s_total++;
 
+    s_rec_first = first; s_rec_count = count; s_rec_indexed = 0;
     dbt_vtx_dbg(s_d3d.current_rsx_state, "arrays", primitive, first, count);
     surf_dbg(s_d3d.current_rsx_state);
     if (!s_d3d.pipeline_ready || !s_d3d.vb_mapped) return;
@@ -23461,6 +23536,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
                primitive, first, count);
         log_count++;
     }
+    s_rec_first = first; s_rec_count = count; s_rec_indexed = 1;
     dbt_vtx_dbg(s_d3d.current_rsx_state, "indexed", primitive, first, count);
     surf_dbg(s_d3d.current_rsx_state);
     if (!s_d3d.pipeline_ready) return;

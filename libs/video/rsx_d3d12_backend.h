@@ -94,6 +94,11 @@ void rsx_d3d12_backend_trophy(const char* caption, const char* name, int grade,
  * (or display.window_size, windowed) is wider. */
 float rsx_d3d12_backend_wide_ratio(void);
 
+/* display.ultrawide, a title whose 2D goes through a flat matrix of its own, not through its camera: the vertex constant
+ * that matrix starts at, and the one of each piece's own matrix before it, or -1. The backend then keeps the 2D in the 16:9
+ * in the middle. Before init, or not at all. */
+void rsx_d3d12_backend_flat_register(int reg, int local_reg);
+
 /* Where the game's window opens: on the monitor with this point on it (a launcher's window, say), given before the window is
  * made; centred in its work area, or covering it borderless. Without one, Windows places the window. */
 void rsx_d3d12_backend_open_on(int x, int y);

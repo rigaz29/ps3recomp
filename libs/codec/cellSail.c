@@ -740,7 +740,9 @@ s32 cellSailGraphicsAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
 }
 
 /* CellSailGraphicsFormat: s8 surface type, s8 tiled, s16 width at +4, s16 height at +6, u32 pitch at +8, u32 alpha at
- * +0xC. What the title prefers is what the pictures are stored as; it is not told apart from what the stream has. */
+ * +0xC. What the title prefers is what the pictures are stored as; it is not told apart from what the stream has.
+ * God of War Origins Collection asks for type 1, RGBA, and its texture's remap undoes that order: given ARGB, a movie
+ * was dark red all over. */
 s32 cellSailGraphicsAdapterSetPreferredFormat(u32 pSelf, u32 pFormat)
 {
     SailAdapter* a = sail_adapter(pSelf);
@@ -994,7 +996,8 @@ s32 cellSailGraphicsAdapterGetFrame(u32 pSelf, u32 pInfo)
     if (yuv && w * h <= 1280 * 720) {
         /* Three frames in turn: the RSX may still be reading the one before. */
         const u32 ea = a->buf[a->tag % SAIL_FRAMES];
-        vdec_store_picture(ea, yuv, w, h, 0, 1, 255);
+        const u8 type = a->format[0];   /* taken for cellVdec's numbers, of which 1, RGBA, was seen */
+        vdec_store_picture(ea, yuv, w, h, type <= 3 ? type : 0, 1, 255);
         sail_frame_info(pInfo, ea, a->tag++, pts);
         a->shown = 1;
         a->shown_pts = pts;

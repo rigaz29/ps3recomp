@@ -167,6 +167,9 @@ s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg);
 s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
                                      CellSailMemAllocatorFuncs* pFuncs, u32 pArg);
 
+/* A movie has been started and its end not reported yet. Any thread. */
+int cellSail_playing(void);
+
 #ifdef __cplusplus
 }
 #endif

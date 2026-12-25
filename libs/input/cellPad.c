@@ -1987,7 +1987,14 @@ static void pad_at_rest(CellPadData* data)
     for (int i = CELL_PAD_BTN_OFFSET_PRESS_RIGHT; i <= CELL_PAD_BTN_OFFSET_PRESS_R2; i++) data->button[i] = 0;
 }
 
-s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+static s32 pad_get_data(u32 port_no, CellPadData* data_guest, int to_guest);
+
+s32 cellPadGetData(u32 port_no, CellPadData* data_guest) { return pad_get_data(port_no, data_guest, 1); }
+
+/* A report of port 0 for the filter alone: the title stands still and reads none. */
+void ps3_pad_filter_read(void) { pad_get_data(0, (CellPadData*)(uintptr_t)16, 0); }
+
+static s32 pad_get_data(u32 port_no, CellPadData* data_guest, int to_guest)
 {
     { static int _once = 0;
       if (!_once++) printf("[cellPad] GetData polling begins (port %u)\n", port_no); }
@@ -2365,7 +2372,7 @@ emit:
     if (port_no == 0 && data->len > 0 && s_pad_filter && s_pad_filter(data->button)) pad_at_rest(data);
     if (s_rec && read_ms && port_no == 0 && data->len > 0)
         pad_rec_report(data->button, (s_port_setting[0] & CELL_PAD_SETTING_PRESS_ON) != 0, read_ms);
-    {
+    if (to_guest) {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
         for (int _i = 0; _i < CELL_PAD_MAX_CODES; _i++)                    /* button[] u16 */

@@ -116,6 +116,10 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #include <SDL2/SDL.h>
 #endif
 
+/* The port holds the title still: silent meanwhile, faded out and in as in the background. */
+static volatile int s_quiet;
+void ps3_audio_quiet(int on) { s_quiet = on != 0; }
+
 /* Portable threading */
 #ifdef _WIN32
   #include <windows.h>
@@ -653,7 +657,7 @@ static void audio_backend_submit(const float* samples, u32 num_samples)
         if (mute < 0) mute = getenv("PS3_MUTE") ? 1 : 0;
         memcpy(buf, samples, num_samples * s_out_ch * sizeof(float));
         static u32 gain = AUDIO_FADE;
-        const int away = audio_in_background();
+        const int away = audio_in_background() || s_quiet;
         if (away || gain < AUDIO_FADE) audio_fade((float*)buf, num_samples, s_out_ch, away, &gain);
         s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
                                                mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);

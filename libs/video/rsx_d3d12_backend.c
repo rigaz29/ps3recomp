@@ -3758,6 +3758,7 @@ static char s_win_title[256];
 static SRWLOCK s_win_title_lock = SRWLOCK_INIT;
 #define WM_APP_TITLE (WM_APP + 1)   /* s_win_title is the title now */
 #define WM_APP_END   (WM_APP + 2)   /* the backend shuts down */
+#define WM_APP_MODE  (WM_APP + 3)   /* borderless if wParam */
 
 /* D3D12_WINDOW_THREAD=0 or 1 goes before what the port asks for. */
 void rsx_d3d12_backend_window_thread(int on)
@@ -3775,6 +3776,12 @@ static void win_set_title(const char* t)
     snprintf(s_win_title, sizeof s_win_title, "%s", t);
     ReleaseSRWLockExclusive(&s_win_title_lock);
     PostMessageA(s_d3d.hwnd, WM_APP_TITLE, 0, 0);
+}
+
+int rsx_d3d12_backend_borderless(void) { return s_borderless; }
+void rsx_d3d12_backend_set_borderless(int on)
+{
+    if (s_d3d.hwnd) PostMessageA(s_d3d.hwnd, WM_APP_MODE, on != 0, 0);
 }
 
 static int (*s_key_hook)(int vk);
@@ -3798,6 +3805,9 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowTextA(hwnd, t);
         return 0;
     }
+    case WM_APP_MODE:
+        d3d12_set_borderless(hwnd, wp != 0);
+        return 0;
     case WM_APP_END:
         DestroyWindow(hwnd);
         return 0;

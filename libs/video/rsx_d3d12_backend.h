@@ -98,6 +98,10 @@ float rsx_d3d12_backend_wide_ratio(void);
  * made; centred in its work area, or covering it borderless. Without one, Windows places the window. */
 void rsx_d3d12_backend_open_on(int x, int y);
 
+/* The window covers its whole monitor, as F11 and Alt+Enter switch it; any thread. */
+int  rsx_d3d12_backend_borderless(void);
+void rsx_d3d12_backend_set_borderless(int on);
+
 /* Before init: 1 gives the window a thread of its own, so that holding or dragging its title bar does not stop the
  * thread that drains and presents. rsx_d3d12_backend_pump_messages still says when it was closed. Off by default. */
 void rsx_d3d12_backend_window_thread(int on);

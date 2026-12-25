@@ -229,6 +229,9 @@ void ps3_pad_settings_changed(void);
  * as in CellPadData), on the title's thread. Not 0: the title gets a pad at rest instead. NULL: no filter. */
 typedef int (*ps3_pad_filter_fn)(const u16* button);
 void ps3_pad_set_filter(ps3_pad_filter_fn fn);
+/* While the port holds the title still, which then reads no pad: reads port 0 for the filter. After the title's
+ * cellPadInit; any thread. */
+void ps3_pad_filter_read(void);
 
 /* The virtual-key code of the first key [keyboard] has for one of its lines
  * ("cross", "l1", "lstick_up"...), 0 for none (Windows). */

@@ -296,6 +296,13 @@ static void sail_open_movie(int slot)
     ReleaseSRWLockExclusive(&s_movie_lock);
 }
 
+int cellSail_playing(void)
+{
+    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++)
+        if (s_sail_players[i].running) return 1;
+    return 0;
+}
+
 static unsigned long long s_sail_started[CELL_SAIL_PLAYER_MAX];   /* PlayerStart, in the PC's milliseconds */
 
 static int sail_start_movie(int slot)

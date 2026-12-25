@@ -120,6 +120,9 @@ s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream);
  * answers follow it (libs/misc/cellAvconfExt.c). */
 u32 cellAudio_output_channels(void);
 
+/* 1: no sound until 0, for a port that holds the title still; it fades. Any thread. */
+void ps3_audio_quiet(int on);
+
 #ifdef __cplusplus
 }
 #endif

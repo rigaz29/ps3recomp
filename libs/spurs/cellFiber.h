@@ -3,8 +3,8 @@
  *
  * The SDK's PPU fibers: cooperative user-level threads that a scheduler runs on
  * one PPU thread. A scheduler (cellFiberPpuInitializeScheduler) owns a set of
- * fibers (cellFiberPpuCreateFiber), cellFiberPpuRunFibers runs them until every
- * one has ended, and fibers block on each other with WaitSignal / SendSignal /
+ * fibers (cellFiberPpuCreateFiber), cellFiberPpuRunFibers runs them until each
+ * has ended or waits, and fibers block on each other with WaitSignal / SendSignal /
  * JoinFiber. Each fiber has its own guest stack (the caller's eaStack) and its
  * own host stack: ucontext on POSIX, Windows fibers on Windows.
  *
@@ -70,7 +70,7 @@ s32 cellFiberPpuFinalizeScheduler(CellFiberPpuScheduler* scheduler);
 s32 cellFiberPpuCreateFiber(CellFiberPpuScheduler* scheduler, CellFiberPpu* fiber, u32 entry, u64 arg,
                             u32 priority, void* eaStack, u32 sizeStack, const CellFiberPpuAttribute* attr);
 
-/* Runs the scheduler's fibers on the calling thread until every one has ended. */
+/* Runs the scheduler's fibers on the calling thread until each has ended or waits (for a signal, or a join). */
 s32 cellFiberPpuRunFibers(CellFiberPpuScheduler* scheduler);
 
 /* Called by a fiber. */

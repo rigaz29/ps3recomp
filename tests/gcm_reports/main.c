@@ -193,6 +193,30 @@ static void test_expect(void)
     ask();
     again = cellGcm_zpass_expect(copy, part[0], 0x100u);
     CHECK(again == 1, "zpass: seen no more, it goes with the copy again");
+
+    /* another model, its eyes of no common shape and far from its other parts: they go by the
+     * distance between the two copies. A mesh a little off that distance does not. */
+    const uint32_t a = 0x5000000u, b = a + 0x1DB900u, eye = 0x40000u;
+    int first = -1, own = 0, off = 0;
+    for (int i = 0; i < 90; i++) {
+        const int in_view = i >= 50;                     /* it comes in through a door */
+        (void)cellGcmSetPrepareFlip(NULL, 0);
+        ask();
+        (void)cellGcm_zpass_expect(seen, a, SHAPE + 7u);
+        (void)cellGcm_zpass_expect(copy, b, SHAPE + 7u);
+        cellGcm_zpass_result(seen + 8, in_view ? 100u : 0u, g_seq_seen);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+        ask();
+        own += cellGcm_zpass_expect(seen, a + eye, 0x201u);
+        if (cellGcm_zpass_expect(copy, b + eye, 0x202u) && first < 0) first = i;
+        cellGcm_zpass_result(seen + 8, in_view ? 20u : 0u, g_seq_seen);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+        ask();
+        off += cellGcm_zpass_expect(copy, b + eye + 0x10u, 0x203u);
+        cellGcm_zpass_result(copy + 8, 0u, g_seq_copy);
+    }
+    CHECK(first >= 50 && first <= 60, "zpass: an eye goes with its copy from the first counts on (round %d)", first);
+    CHECK(own == 0 && off == 0, "zpass: its other, and a mesh off the distance, do not (%d, %d)", own, off);
     cellGcm_zpass_observer = NULL;
 }
 

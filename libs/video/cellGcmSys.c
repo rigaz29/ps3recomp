@@ -407,6 +407,9 @@ static u32 s_zp_nkey[ZP_N], s_zp_nshape[ZP_N], s_zp_nflip[ZP_N];   /* the same f
 typedef struct { u32 key, flip, vis, on, shape, zeros, blank; } ZxLast;
 static ZxLast s_zx[ZX_N];
 static ZxLast s_zx_seen[ZX_N];                   /* by the shape's low bits: key the mesh, vis the shape */
+#define ZX_STEPS 16u
+#define ZX_AGREE 8u      /* so many counts with one distance between two copies' streams, and it is known */
+static struct { u32 step, flip, n; } s_zx_step[ZX_STEPS];
 static int s_zx_on;
 /* cellGcm_zpass_hidden: the counts by mesh, for the rule by the last counts alone. */
 #define ZO_N 16384u
@@ -605,6 +608,39 @@ static ZxLast* gcm_zx_slot(u32 key, int add)
     return old;
 }
 
+/* Two copies of a model are loaded alike, so every part of one lies as far from its other. */
+static void gcm_zx_step_learn(u32 step)
+{
+    const u32 now = s_flip_request_count;
+    u32 at = 0;
+    for (u32 i = 0; i < ZX_STEPS; i++) {
+        if (s_zx_step[i].n && s_zx_step[i].step == step) {
+            if (now - s_zx_step[i].flip > ZX_GONE) s_zx_step[i].n = 0;
+            if (s_zx_step[i].n < ZX_AGREE) s_zx_step[i].n++;
+            s_zx_step[i].flip = now;
+            return;
+        }
+        const u32 a = s_zx_step[i].n ? now - s_zx_step[i].flip : 0xFFFFFFFFu, b = s_zx_step[at].n ? now - s_zx_step[at].flip : 0xFFFFFFFFu;
+        if (a > b || (a == b && s_zx_step[i].n < s_zx_step[at].n)) at = i;
+    }
+    s_zx_step[at].step = step;
+    s_zx_step[at].flip = now;
+    s_zx_step[at].n = 1;
+}
+
+/* Was the mesh at a known distance from this one, its other in the other copy, just seen? For
+ * the parts whose shape does not tell. */
+static int gcm_zx_other_seen(u32 key)
+{
+    const u32 now = s_flip_request_count;
+    for (u32 i = 0; i < ZX_STEPS; i++) {
+        if (s_zx_step[i].n < ZX_AGREE || now - s_zx_step[i].flip > ZX_GONE) continue;
+        const ZxLast* o = gcm_zx_slot(key - s_zx_step[i].step, 0);
+        if (o && now - o->vis <= ZX_FLIPS) return 1;
+    }
+    return 0;
+}
+
 /* A mesh not seen for a while, and no other of its shape: is it a part of a copy to be left
  * out? The parts' vertex streams (the keys) lie one after another, so it goes with the
  * nearest mesh that is known, as the copy or as seen. */
@@ -642,8 +678,10 @@ static int gcm_zx_in_layer(const ZxLast* e)
  * be left out, and is left out until it is seen itself. The rule above lets it
  * through for some frames after each cut, before the other copy's counts are back.
  *
- * Not every part of a copy has its other: God of War: Ascension's Kratos has three whose
- * vertex data differs between the two, and eyes that are not skinned. One not seen in its
+ * Not every part of a copy has another of its shape: God of War: Ascension's Kratos has
+ * three whose vertex data differs between the two, and eyes that are not skinned. The two
+ * copies' streams lie at one distance for all parts, which the others tell, and that
+ * finds the eyes (gcm_zx_other_seen). What is left: one not seen in its
  * last ZX_BLANK counts (asked again at twice that, and so on: most such meshes are only
  * behind something) that lies among the parts of a known copy is a part of it, until it is
  * seen (gcm_zx_in_layer).
@@ -671,7 +709,7 @@ int cellGcm_zpass_expect(u32 report_ea, u32 key, u32 shape)
     if (e && e->shape == shape && now - e->vis > 2u) {
         const ZxLast* o = &s_zx_seen[shape & (ZX_N - 1u)];
         if (e->zeros >= ZX_LAYER ||
-            (now - e->flip <= ZX_FLIPS && o->vis == shape && o->key != key && now - o->flip <= ZX_FLIPS)) {
+            (now - e->flip <= ZX_FLIPS && ((o->vis == shape && o->key != key && now - o->flip <= ZX_FLIPS) || gcm_zx_other_seen(key)))) {
             vm_write32(ea, 0u);
             if (early) vm_write32(ea + 4u, 0u);   /* the title's "no report yet": the job draws while it is not 0 */
             hidden = 1;
@@ -849,7 +887,10 @@ void cellGcm_zpass_result(u32 value_ea, u32 count, u32 seq)
             o->key = e->key;
             o->vis = shape;
             o->flip = e->flip;
-        } else if (!count && e->zeros < ZX_LAYER && o->vis == shape && o->key != e->key && e->flip - o->flip <= ZX_FLIPS) {
+        } else if (!count && o->vis == shape && o->key != e->key && e->flip - o->flip <= ZX_FLIPS) {
+            gcm_zx_step_learn(e->key - o->key);
+            if (e->zeros < ZX_LAYER) e->zeros++;
+        } else if (!count && e->zeros < ZX_LAYER && gcm_zx_other_seen(e->key)) {
             e->zeros++;
         } else if (!count && e->zeros < ZX_LAYER && ++e->blank >= ZX_BLANK && !(e->blank & (e->blank - 1u)) && gcm_zx_in_layer(e)) {
             e->zeros = ZX_LAYER;

@@ -8825,6 +8825,9 @@ static int shot_png(ID3D12Resource* buf, u32 w, u32 h, u32 pitch)
     snprintf(path, sizeof path, "%s\\%s_%04u%02u%02u_%02u%02u%02u_%03u.png", dir,
              g_rsx_title_base[0] ? g_rsx_title_base : "ps3recomp", t.wYear, t.wMonth, t.wDay,
              t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    /* A title's name can have what a file's cannot: behind "God of War:" the picture went into a hidden stream of an
+     * empty file. */
+    for (char* c = path + strlen(dir) + 1; *c; c++) if ((unsigned char)*c < 32 || strchr("<>:\"/\\|?*", *c)) *c = '_';
     FILE* f = fopen(path, "wb");
     if (f) {
         static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };

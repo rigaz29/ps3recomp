@@ -2123,7 +2123,8 @@ skip_inject: ;
       } }
 
     /* PAD_SCRIPT="<sec>:<mask>,<sec>:<mask>,..." -- press a NAMED button at a
-     * given wall-clock second (or flip, under PAD_CLOCK=flips), each held ~250 ms. PAD_AUTOPRESS only pulses
+     * given wall-clock second (or flip, under PAD_CLOCK=flips), each held for 40
+     * polls, or as many as a third field says (<sec>:<mask>:<polls>). PAD_AUTOPRESS only pulses
      * CROSS and START, which is enough to clear a "press start" screen but not
      * to navigate a menu: You Don't Know Jack needs DOWN to move off its name
      * field before CROSS means anything. Masks are CELL_PAD_CTRL_* packed as
@@ -2131,7 +2132,7 @@ skip_inject: ;
      * LEFT 0x0080, RIGHT 0x0020, CROSS 0x4000, CIRCLE 0x2000, TRIANGLE 0x1000.
      * Legit input simulation on the same footing as PAD_AUTOPRESS/PAD_STICK. */
     { static int s_sc = -1;
-      static struct { double t; unsigned mask; } ev[256]; static int n_ev = 0;
+      static struct { double t; unsigned mask; int polls; } ev[256]; static int n_ev = 0;
       static unsigned long long t0 = 0;   /* not ULONGLONG: this builds on POSIX too */
       if (s_sc < 0) {
           s_sc = 0;
@@ -2143,7 +2144,8 @@ skip_inject: ;
                   double t = strtod(p, (char**)&p);
                   if (*p == ':') p++;
                   unsigned m = (unsigned)strtoul(p, (char**)&p, 0);
-                  ev[n_ev].t = t; ev[n_ev].mask = m; n_ev++;
+                  int n = *p == ':' ? (int)strtol(p + 1, (char**)&p, 10) : 0;
+                  ev[n_ev].t = t; ev[n_ev].mask = m; ev[n_ev].polls = n > 0 ? n : 40; n_ev++;
                   while (*p == ',' || *p == ' ') p++;
               }
               printf("[cellPad] PAD_SCRIPT: %d event(s)%s\n", n_ev,
@@ -2160,7 +2162,7 @@ skip_inject: ;
            * looks like regardless of poll rate. */
           static int fired[256], held[256];
           for (int i = 0; i < n_ev; i++) {
-              if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = 40; }
+              if (!fired[i] && now >= ev[i].t) { fired[i] = 1; held[i] = ev[i].polls; }
               if (held[i] > 0) {
                   held[i]--;
                   data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(ev[i].mask & 0xFF);

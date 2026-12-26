@@ -3676,6 +3676,19 @@ extern "C" void lv2_syscall(ppu_context* ctx)
             if (n < 20) { fprintf(stderr, "[tty] suspicious len=%u (buf=0x%08X) clamped\n", len, buf); n++; }
             wlen = 0x4000u;
         }
+        /* TTY_DROP=<text>: lines that start with it are not printed. God of War II's movie player prints
+         * "cellSysutilCheckCallback: <time> s" thousands of times a second, no two alike. */
+        { static const char* drop = (const char*)-1;
+          if (drop == (const char*)-1) { drop = getenv("TTY_DROP"); if (drop && !*drop) drop = NULL; }
+          if (drop && vm_base) {
+              uint32_t i = 0;
+              while (drop[i] && i < wlen && (char)vm_read8(buf + i) == drop[i]) i++;
+              if (!drop[i]) {
+                  if (pwl) vm_write32(pwl, len);
+                  ctx->gpr[3] = 0;
+                  return;
+              }
+          } }
         /* Collapse a repeating line. A title that logs an error from inside a
          * retry loop prints it thousands of times a second, and every one of
          * those is an unbuffered fwrite+fflush on the guest thread -- our

@@ -319,6 +319,11 @@ typedef struct {
     u16   tex_zok;      /* prepass: units whose offset a depth surface wrote
                          * last (or nothing seen yet), so may be read as depth */
     u32   blit_src, blit_sp, blit_dst, blit_dp, blit_w, blit_h;
+    /* A blit op that scales into the display (d3d12_blit_resolve_observed): blit_w x blit_h of its pixels from
+     * rz_x, rz_y, the first read at rz_u, rz_v past blit_src and the next rz_du, rz_dv on. */
+    int   is_resolve;
+    u32   rz_x, rz_y;
+    float rz_u, rz_v, rz_du, rz_dv;
     /* A colour target in main memory (rec_mwb): its offset (0 = none), pitch,
      * clip and SET_SURFACE_FORMAT, for the write-back at the batch's end. */
     u32   mwb_off, mwb_pitch, mwb_w, mwb_h, mwb_fmt;
@@ -14954,7 +14959,7 @@ static u32 rec_surface_a(void)
 static void rec_not_copy(D3D12DrawRecord* dr)
 {
     dr->snap_ea = 0; dr->snap_slot = -1; dr->snap_src = 0;
-    dr->is_blit = 0; dr->flip_key = 0; dr->zq_op = 0;
+    dr->is_blit = 0; dr->is_resolve = 0; dr->flip_key = 0; dr->zq_op = 0;
 }
 
 static u32 rec_wpos_win(void)
@@ -17221,6 +17226,152 @@ static int blit_rt_find(u32 off, u32 pitch, u32* x, u32* y)
     return best;
 }
 
+/* cellGcm_blit_resolve_observer: a scaled copy into a display buffer. God of War Collection's menu draws at 2560x1440
+ * and halves it into its 1280x720 display buffers in pieces of 512x512, so nothing is ever drawn to the display itself.
+ * Recorded at its place and drawn from the target that holds the source to the backbuffer (blit_resolve_draw).
+ * Without RSX_DISPLAY_RT only: there the display buffers have targets of their own. BLIT_RESOLVE=0: off. */
+static int d3d12_blit_resolve_observed(u32 src_off, u32 src_pitch, float u, float v, float du, float dv,
+                                       u32 x, u32 y, u32 w, u32 h)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("BLIT_RESOLVE"); on = e ? atoi(e) : 1; }
+    if (!on || display_rt_on() || !s_d3d.initialized || !src_pitch || s_d3d.draw_count >= MAX_DRAWS) return 0;
+    int held = 0;   /* drawn to in this batch: the pieces of one copy find it at the record before them */
+    for (u32 i = s_d3d.draw_count; i-- > 0 && !held;) {
+        const D3D12DrawRecord* r = &s_d3d.draws[i];
+        if (r->is_resolve) held = r->blit_sp == src_pitch;
+        else held = r->rt_off && !(r->rt_off & (DISP_RT_TAG | Y16_RT_TAG)) && src_off >= r->rt_off &&
+                    (src_off - r->rt_off) / src_pitch < r->rt_h;
+    }
+    if (!held) return 0;
+    D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count++];
+    memset(dr, 0, sizeof(*dr));
+    dr->is_vp = 1; dr->is_clear = 1; dr->tex_slot = -1; dr->snap_slot = -1;
+    dr->is_blit = 1; dr->is_resolve = 1;
+    dr->blit_src = src_off; dr->blit_sp = src_pitch;
+    dr->blit_w = w; dr->blit_h = h;
+    dr->rz_x = x; dr->rz_y = y;
+    dr->rz_u = u; dr->rz_v = v; dr->rz_du = du; dr->rz_dv = dv;
+    s_d3d.merge_prev_draw = 0;
+    s_ix_run_valid = 0;
+    s_raw_run_valid = 0;
+    return 1;
+}
+
+static ID3D12RootSignature* s_rz_rs;
+static ID3D12PipelineState* s_rz_pso;
+static int rz_init(void)
+{
+    if (s_rz_pso) return 1;
+    static int failed = 0;
+    if (failed) return 0;
+    failed = 1;
+    static const char vs[] =
+        "cbuffer C : register(b0) { float2 a; float2 b; };\n"
+        "float4 main(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {\n"
+        "    float2 p = float2((id << 1) & 2, id & 2);\n"
+        "    uv = lerp(a, b, p);\n"
+        "    return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+        "}\n";
+    static const char ps[] =
+        "Texture2D<float4> src : register(t0);\n"
+        "SamplerState smp : register(s0);\n"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return src.SampleLevel(smp, uv, 0); }\n";
+    ID3DBlob *vb = NULL, *pb = NULL, *err = NULL;
+    if (FAILED(rsx_compile_own(vs, sizeof vs - 1, "resolve_vs", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &err)) ||
+        FAILED(rsx_compile_own(ps, sizeof ps - 1, "resolve_ps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &err))) {
+        printf("[D3D12] scaled copy shader: %s%c", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
+        return 0;
+    }
+    D3D12_DESCRIPTOR_RANGE rg = {0};
+    rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    rg.NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER rp[2] = {0};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable.NumDescriptorRanges = 1;
+    rp[0].DescriptorTable.pDescriptorRanges = &rg;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;   /* b0 = the texture coordinates of the piece's corners */
+    rp[1].Constants.Num32BitValues = 4;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    D3D12_STATIC_SAMPLER_DESC ss = {0};
+    ss.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    ss.MaxLOD = D3D12_FLOAT32_MAX;
+    ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd = {0};
+    rd.NumParameters = 2; rd.pParameters = rp;
+    rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
+    ID3DBlob* sig = NULL;
+    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
+        FAILED(s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0, sig->lpVtbl->GetBufferPointer(sig),
+               sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_rz_rs)))
+        return 0;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+    pd.pRootSignature = s_rz_rs;
+    pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
+    pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
+    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+    pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.SampleDesc.Count = 1;
+    if (FAILED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
+            s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&s_rz_pso)))
+        return 0;
+    failed = 0;
+    return 1;
+}
+
+/* The op, in the VP pass: into the backbuffer (rtv). Returns 1 when it drew, which leaves the guest path's root
+ * signature, heaps and targets unbound. */
+static int blit_resolve_draw(const D3D12DrawRecord* dr, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+{
+    u32 sx, sy;
+    const int s = blit_rt_find(dr->blit_src, dr->blit_sp, &sx, &sy);
+    if (s < 0 || !rz_init()) return 0;
+    const OffRT* r = &s_d3d.off_rt[s];
+    const int sub = r->sub_cur && r->sub;   /* its twin has the last draw */
+    if (sub) rt_sub_transition(s, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    else off_rt_transition(s, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+    cl->lpVtbl->OMSetRenderTargets(cl, 1, &rtv, FALSE, NULL);
+    const float kx = (float)s_d3d.pw / (float)s_d3d.width, ky = (float)s_d3d.ph / (float)s_d3d.height;
+    const D3D12_VIEWPORT vp = { (float)dr->rz_x * kx, (float)dr->rz_y * ky, (float)dr->blit_w * kx, (float)dr->blit_h * ky,
+                                0.0f, 1.0f };
+    const D3D12_RECT sc = { (LONG)(vp.TopLeftX + 0.5f), (LONG)(vp.TopLeftY + 0.5f),
+                            (LONG)(vp.TopLeftX + vp.Width + 0.5f), (LONG)(vp.TopLeftY + vp.Height + 0.5f) };
+    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_rz_rs);
+    cl->lpVtbl->SetPipelineState(cl, s_rz_pso);
+    ID3D12DescriptorHeap* hp[] = { s_d3d.srv_heap };
+    cl->lpVtbl->SetDescriptorHeaps(cl, 1, hp);
+    D3D12_GPU_DESCRIPTOR_HANDLE gh;
+    s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &gh);
+    gh.ptr += (u64)((sub ? SUB_SRV_BASE : RT_SRV_BASE) + s) * s_d3d.srv_inc;
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, gh);
+    /* rz_u is where the first pixel's middle reads, half a step in from the piece's edge. */
+    const float u0 = (float)sx + dr->rz_u - 0.5f * dr->rz_du, v0 = (float)sy + dr->rz_v - 0.5f * dr->rz_dv;
+    const float k[4] = { u0 / (float)r->w, v0 / (float)r->h, (u0 + (float)dr->blit_w * dr->rz_du) / (float)r->w,
+                         (v0 + (float)dr->blit_h * dr->rz_dv) / (float)r->h };
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 4, k, 0);
+    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+    { static int _n = 0;
+      if (PS3_LOG_FIRST(_n, 6))
+          fprintf(stderr, "[blit-resolve] 0x%X (%u,%u) step %.2f,%.2f -> the display (%u,%u) %ux%u%c",
+                  r->off, sx, sy, dr->rz_du, dr->rz_dv, dr->rz_x, dr->rz_y, dr->blit_w, dr->blit_h, 10); }
+    return 1;
+}
+
 /* The op, in the VP pass. */
 static void blit_rt_copy(const D3D12DrawRecord* dr)
 {
@@ -19205,6 +19356,17 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                 const D3D12DrawRecord* dr = &s_d3d.draws[d];
                 if (!dr->is_vp) continue;
                 if (dr->snap_ea) { blit_snap_take(dr, fi); continue; }
+                if (dr->is_resolve) {
+                    if (blit_resolve_draw(dr, rtv_handle)) {
+                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
+                        { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
+                          s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
+                        for (int _s = 0; _s < VP_TEX_UNITS; _s++) samp_bound[_s] = -1;
+                        raw_bound = 0;
+                        force_rebind = 1;
+                    }
+                    continue;
+                }
                 if (dr->is_blit) { blit_rt_copy(dr); force_rebind = 1; continue; }
                 if (dr->flip_key) {
                     const int fslot = off_rt_find(dr->flip_key);
@@ -20624,7 +20786,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
      * order, in one command list. Empty batches still present (boot/idle). */
     int flip_has_display = (s_d3d.draw_count == 0);
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++)
-        if (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0) {
+        if (s_d3d.draws[_i].is_resolve || (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0)) {
             flip_has_display = 1;
             break;
         }
@@ -24189,6 +24351,8 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
       extern void (*cellGcm_blit_local_observer)(u32, u32, u32, u32, u32, u32);
       cellGcm_blit_observer = d3d12_blit_observed;
       cellGcm_blit_local_observer = d3d12_blit_local_observed;
+      extern int (*cellGcm_blit_resolve_observer)(u32, u32, float, float, float, float, u32, u32, u32, u32);
+      cellGcm_blit_resolve_observer = d3d12_blit_resolve_observed;
       extern void (*cellGcm_flip_observer)(u32);
       cellGcm_flip_observer = d3d12_flip_observed;
       extern void (*cellGcm_zpass_observer)(int, u32, u32);
@@ -24745,7 +24909,7 @@ void rsx_d3d12_backend_present(void)
     static int s_seen_content = 0;
     int has_display = (s_d3d.draw_count == 0 && !s_seen_content);
     for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++)
-        if (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0) {
+        if (s_d3d.draws[_i].is_resolve || (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0)) {
             has_display = 1;
             break;
         }

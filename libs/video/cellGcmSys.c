@@ -1844,6 +1844,14 @@ void (*cellGcm_blit_observer)(int src_display, u32 src_off, u32 sx, u32 sy, u32 
  * and the pitches. */
 void (*cellGcm_blit_local_observer)(u32 src_off, u32 src_pitch, u32 dst_off, u32 dst_pitch,
                                     u32 w, u32 h) = NULL;
+/* The same renderer, told of each scaled 32-bit copy from local memory into a
+ * display buffer: a title that draws at two samples a pixel each way and makes
+ * its frame with the 2D engine. The source's offset and pitch, where in it the
+ * first pixel is read and the step a pixel (texels), and the pixels of the
+ * display buffer that the clip leaves. Returns 1 when the source is a target
+ * it holds: guest memory has nothing to copy then. */
+int (*cellGcm_blit_resolve_observer)(u32 src_off, u32 src_pitch, float u, float v, float du, float dv,
+                                     u32 x, u32 y, u32 w, u32 h) = NULL;
 /* The same renderer, told of each copy's destination in guest memory (its
  * effective address and the bytes from its first row's start to its last row's
  * end) before the copy writes it. The RSX makes a copy after the draws before it
@@ -1938,6 +1946,37 @@ static void nv3089_blit(void)
         cellGcm_blit_local_observer(s_nv3089.in_off + v0 * in_pitch + u0 * 4u, in_pitch,
                                     s_gcm2d.dst_offset + out_y * dst_pitch + out_x * 4u, dst_pitch,
                                     out_w, out_h);
+    }
+    if (cellGcm_blit_resolve_observer && !rsx_live_draw_enabled() && !s_nv309e.active &&
+        (s_nv3089.ds_dx != 0x100000u || s_nv3089.dt_dy != 0x100000u) &&
+        ((s_nv3089.fmt & 0xFF) == 3u || (s_nv3089.fmt & 0xFF) == 4u) &&
+        s_nv3089.src_dma != 0xFEED0001u && s_gcm2d.dst_dma != 0xFEED0001u) {
+        for (int i = 0; i < CELL_GCM_MAX_DISPLAY_BUFFER_NUM; i++) {
+            const CellGcmDisplayInfo* db = &s_display_buffers[i];
+            if (!s_display_buffer_set[i] || !db->pitch || db->pitch != dst_pitch || s_gcm2d.dst_offset < db->offset ||
+                s_gcm2d.dst_offset - db->offset >= db->pitch * db->height)
+                continue;
+            /* The destination surface starts inside the buffer when the copy is made in pieces, and the clip
+             * counts from that start. A clip size of zero means unclipped, as below. */
+            const u32 rel = s_gcm2d.dst_offset - db->offset;
+            const u32 bx = (rel % db->pitch) / 4u, by = rel / db->pitch;
+            const u32 cx = s_nv3089.clip_pt & 0xFFFF, cy = s_nv3089.clip_pt >> 16;
+            const u32 cw = s_nv3089.clip_sz & 0xFFFF, ch = s_nv3089.clip_sz >> 16;
+            const u32 x0 = out_x > cx ? out_x : cx, y0 = out_y > cy ? out_y : cy;
+            u32 x1 = out_x + out_w, y1 = out_y + out_h;
+            if (cw && x1 > cx + cw) x1 = cx + cw;
+            if (ch && y1 > cy + ch) y1 = cy + ch;
+            if (bx + x1 > db->width)  x1 = db->width > bx ? db->width - bx : 0;
+            if (by + y1 > db->height) y1 = db->height > by ? db->height - by : 0;
+            if (x0 >= x1 || y0 >= y1) break;
+            const float du = (float)s_nv3089.ds_dx / 1048576.0f, dv = (float)s_nv3089.dt_dy / 1048576.0f;
+            if (cellGcm_blit_resolve_observer(s_nv3089.in_off, in_pitch,
+                                              (float)(s_nv3089.in_uv & 0xFFFF) / 16.0f + (float)(x0 - out_x) * du,
+                                              (float)(s_nv3089.in_uv >> 16) / 16.0f + (float)(y0 - out_y) * dv, du, dv,
+                                              bx + x0, by + y0, x1 - x0, y1 - y0))
+                return;
+            break;
+        }
     }
     /* Only the 32-bit colour formats are handled; anything else would need a
      * per-format converter and is better skipped loudly than written wrong. */

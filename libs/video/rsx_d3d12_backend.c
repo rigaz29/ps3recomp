@@ -6088,6 +6088,10 @@ static volatile LONG s_ovs_vram_mb, s_ovs_ram_mb, s_ovs_ram_total_mb;   /* from 
 static int (*s_ovs_line)(char* out, int max);   /* the game's line at the panel's foot */
 
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max)) { s_ovs_line = fn; }
+
+static rsx_overlay_paint s_ovp_fn;       /* the port's own panel, in the neon one's place */
+static volatile LONG s_ovp_lines;        /* the picture's height the presenting thread wants it for */
+void rsx_d3d12_backend_overlay_painter(rsx_overlay_paint fn) { s_ovp_fn = fn; }
 static int s_gts_v = -1;   /* gts_on: the GPU's times are taken; -1 to be looked at */
 static int ovs_on(void) { return d3d12_show_fps() >= 2; }        /* a panel: either */
 static int ovs_stats_on(void) { return d3d12_show_fps() == 3; }  /* the stats panel */
@@ -6840,8 +6844,29 @@ static void ov_render_neon(float k)
     back ^= 1;
 }
 
+/* The port's own panel (rsx_d3d12_backend_overlay_painter), into two images in turn as the others. */
+static void ov_render_port(int lines)
+{
+    static u32* pair[2];
+    static int back;
+    if (!pair[back] && !(pair[back] = (u32*)malloc((size_t)OVS_W * OVS_H * 4))) return;
+    float ft[OVS_HIST];
+    const int at = s_ovs_ft_i;
+    for (int i = 0; i < OVS_HIST; i++) ft[i] = s_ovs_ft[(at + i) % OVS_HIST];
+    const rsx_overlay_frames f = { s_ovs_fps, s_ovs_ms, ft, OVS_HIST };
+    int w = 0, h = 0, margin = 0;
+    if (!s_ovp_fn(pair[back], OVS_W, OVS_W, OVS_H, lines, &f, &w, &h, &margin)) w = h = 0;
+    EnterCriticalSection(&s_ovs_lock);
+    s_ovs_front = pair[back];
+    s_ovs_fw = w;
+    s_ovs_fh = h;
+    s_ovs_fo = margin;
+    LeaveCriticalSection(&s_ovs_lock);
+    back ^= 1;
+}
+
 /* The presenting thread's part: the last finished image into dst (rows OV_W * 4 apart); its size,
- * and how far in its box is, come back. */
+ * and how far in its box is (of the port's own: its distance from the corner), come back. */
 static void ovs_copy(unsigned char* dst, u32* pw, u32* ph, u32* po)
 {
     *pw = *ph = *po = 0;
@@ -6864,6 +6889,9 @@ static DWORD WINAPI ovs_painter(LPVOID arg)
         if (ovs_stats_on()) {
             const LONG font = InterlockedCompareExchange(&s_ovs_font, 0, 0);
             if (font) ov_render_panel((u32)font);
+        } else if (s_ovp_fn) {
+            const LONG lines = InterlockedCompareExchange(&s_ovp_lines, 0, 0);
+            if (lines) ov_render_port((int)lines);
         } else {
             const LONG k = InterlockedCompareExchange(&s_ovn_k, 0, 0);
             if (k) ov_render_neon((float)k / 1000.0f);
@@ -7450,6 +7478,7 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     const float nk = ovn_k_for(s_d3d.bb_h);   /* the neon panel's scale */
     if (panel) {
         InterlockedExchange(&s_ovs_font, (LONG)pfont);
+        InterlockedExchange(&s_ovp_lines, (LONG)s_d3d.bb_h);
         InterlockedExchange(&s_ovn_k, (LONG)lroundf(nk * 1000.0f));
     }
     static char shown[2][64];
@@ -7580,7 +7609,10 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
         /* the panel in the top right corner, a texel to a pixel: the stats panel pfont in, the neon
          * one's box 44 x 40 in at 720 lines (its border just outside it) */
         float x = bw - (float)pfont - (float)pw, y = (float)pfont;
-        if (!ovs_stats_on()) {
+        if (!ovs_stats_on() && s_ovp_fn) {
+            x = bw - (float)po - (float)pw;
+            y = (float)po;
+        } else if (!ovs_stats_on()) {
             x = bw - (float)ovn_px(44.0f, nk) - (float)(pw - po);
             y = (float)ovn_px(40.0f, nk) - (float)po;
         }

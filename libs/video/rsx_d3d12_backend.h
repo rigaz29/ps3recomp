@@ -67,6 +67,15 @@ void rsx_d3d12_backend_camera_also(int reg);
 /* A line of the game's own at the foot of the stats panel: fn writes it and returns its length, 0 for none. */
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
 
+/* The port's own panel for display.show_fps = overlay, in place of the neon one. Called about ten times a second on a
+ * thread of its own with room for max_w x max_h pixels, rows pitch pixels apart: premultiplied, red in the lowest byte.
+ * lines is the picture's height, to be scaled by; frame_ms the last frames' times, the oldest first. It gives its size and
+ * how far from the top right corner it goes, and returns 0 when there is nothing to show. Before init. */
+typedef struct { double fps, ms; const float* frame_ms; int frames; } rsx_overlay_frames;
+typedef int (*rsx_overlay_paint)(u32* rgba, int pitch, int max_w, int max_h, int lines, const rsx_overlay_frames* f,
+                                 int* w, int* h, int* margin);
+void rsx_d3d12_backend_overlay_painter(rsx_overlay_paint fn);
+
 /* A message at the top left for two seconds, as F11 and F12 give; any thread. msg stays the caller's (a literal). */
 void rsx_d3d12_backend_toast(const char* msg);
 

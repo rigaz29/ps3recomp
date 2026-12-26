@@ -1395,6 +1395,38 @@ static int pad_port_kind(int p)
     return PS3_PAD_KIND_XBOX;
 }
 
+/* For a port's own window (cellPad.h). The left stick counts as the d-pad from half its way. */
+int ps3_pad_controllers_read(u16* buttons, int* kind)
+{
+    int n = 0;
+    *buttons = 0;
+    *kind = PS3_PAD_KIND_NONE;
+    if (pad_device() == PAD_DEV_NONE) return 0;
+    pad_lock();
+    if (!p_xi_get_state) pad_xinput_load();
+    pad_poll_host();
+    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
+        const PadHostState* hs = &s_host_state[p];
+        if (!hs->connected) continue;
+        u16 b = hs->buttons;
+        if (hs->analog_ly < 64)  b |= CELL_PAD_CTRL_UP;
+        if (hs->analog_ly > 191) b |= CELL_PAD_CTRL_DOWN;
+        if (hs->analog_lx < 64)  b |= CELL_PAD_CTRL_LEFT;
+        if (hs->analog_lx > 191) b |= CELL_PAD_CTRL_RIGHT;
+        if (!n++ || (b && !*buttons)) *kind = pad_port_kind(p);
+        *buttons |= b;
+    }
+    pad_unlock();
+    return n;
+}
+
+void ps3_pad_controllers_close(void)
+{
+    pad_lock();
+    pad_shutdown_backend();
+    pad_unlock();
+}
+
 typedef struct { u16 buttons; u8 pushed; } PadSeen;   /* pushed: bit 0 the left stick, bit 1 the right */
 static int pad_news(PadSeen* seen, const PadHostState* hs)
 {

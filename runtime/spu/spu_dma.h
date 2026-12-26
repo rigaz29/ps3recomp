@@ -948,9 +948,49 @@ static inline int mfc_cmd_is_get(uint32_t cmd)
  * read from the local store, whichever way they went, after the GET hook). */
 void spu_jobcap_transfer_done(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd);
 #endif
+static inline uint64_t spu_dma_repeat_now_us(void);
+/* SPU_DMA_NOTE=<from>,<until>[,<max>]: in those seconds of the run, every transfer (a list's one by one), with how many
+ * of its bytes are not zero and the first four words. Says at which step of a pipeline of jobs the data goes missing.
+ * At most <max> lines (4000). */
+static SPU_NOINLINE_COLD void spu_dma_note(const spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
+{
+    static double from = -1, until = 0;
+    static long max = 4000, n;
+    if (from < 0) {
+        double a = 0, b = 0;
+        long m = 0;
+        const char* e = getenv("SPU_DMA_NOTE");
+        if (e && sscanf(e, "%lf,%lf,%ld", &a, &b, &m) >= 2) { until = b; if (m > 0) max = m; }
+        from = a;
+    }
+    static uint64_t t0;
+    const uint64_t now = spu_dma_repeat_now_us();
+    if (!t0) t0 = now;
+    const double t = (double)(now - t0) / 1e6;
+    if (t < from || t >= until || !size || !vm_base) return;
+    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= max) return;
+    const int get = mfc_is_get(cmd);
+    const uint8_t* src = get ? vm_base + (uint32_t)ea : spu->ls + (lsa & SPU_LS_MASK);
+    uint32_t nz = 0;
+    for (uint32_t i = 0; i < size; i++) nz += src[i] != 0;
+    uint8_t w[16] = {0};
+    memcpy(w, src, size < 16 ? size : 16);
+    fprintf(stderr, "[dma-note] %.4f spu=%X pc=%05X %s ls=%05X ea=%08X size=%X nz=%X: %02X%02X%02X%02X %02X%02X%02X%02X "
+            "%02X%02X%02X%02X %02X%02X%02X%02X\n", t, spu->spu_id, (uint32_t)spu->pc & SPU_LS_MASK, get ? "GET" : "PUT",
+            lsa & SPU_LS_MASK, (uint32_t)ea, size, nz, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10],
+            w[11], w[12], w[13], w[14], w[15]);
+}
+static inline int spu_dma_note_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SPU_DMA_NOTE") != NULL;
+    return on;
+}
+
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+    if (spu_dma_note_on()) spu_dma_note(spu, lsa, ea, size, cmd);
 #ifdef PS3_SPU_JOBCAP
     { const uint32_t c = cmd & 0xFFu, hi = c & 0xF0u;
       if (c != 0x64u && (hi == 0x40u || hi == 0x50u)) { SPU_JS_ADD(SPU_JS_GET, 1); SPU_JS_ADD(SPU_JS_GET_B, size); }

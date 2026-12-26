@@ -14,7 +14,7 @@
  *      fiber that must survive every switch. A signal sent before the wait is not lost.
  *   3. JoinFiber from a fiber (it hands control back to the scheduler meanwhile) and from outside, with the exit
  *      status; Exit ends a fiber on the spot; Yield goes behind the fibers of the same priority; Self.
- *   4. A signal sent from another host thread wakes a scheduler that had nothing left to run (POSIX only).
+ *   4. RunFibers returns while its fibers wait, and goes on with them after a signal sent between two runs.
  *   5. The error codes, and Finalize while the scheduler runs.
  *
  * The guest entry is a host function: the PPU thread trampoline is a stub that finds it by the descriptor address in
@@ -27,10 +27,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef _WIN32
-#include <pthread.h>
-#include <unistd.h>
-#endif
 
 /* ---------------------------------------------------------------------------
  * Guest memory. cellFiber.c writes through vm_write32/vm_memset, so a plain host buffer standing in for guest memory is
@@ -317,43 +313,37 @@ static void case_join_exit_yield_self(void)
 }
 
 /* ---------------------------------------------------------------------------
- * Case 4: a signal from another host thread
+ * Case 4: the scheduler's own thread signals between runs (God of War Origins Collection's main thread)
  * -----------------------------------------------------------------------*/
-#ifndef _WIN32
 static fiber_ref waiter4;
-static volatile int woke4, sender_done;
+static int woke4;
 
 static int32_t waiter4_entry(uint64_t arg)
 {
     (void)arg;
-    CHECK_RC(cellFiberPpuWaitSignal(), CELL_OK);
-    woke4 = 1;
+    for (int i = 0; i < 3; i++) {
+        CHECK_RC(cellFiberPpuWaitSignal(), CELL_OK);
+        woke4++;
+    }
     return 4;
 }
 
-static void* sender4(void* unused)
-{
-    (void)unused;
-    usleep(30 * 1000);                           /* RunFibers has nothing left to run by now */
-    sender_done = 1;
-    cellFiberPpuSendSignal(FIBER(waiter4), NULL);
-    return NULL;
-}
-
-static void case_signal_from_thread(void)
+static void case_signal_between_runs(void)
 {
     CellFiberPpuScheduler* s = new_scheduler();
     waiter4 = new_fiber(s, waiter4_entry, 0, 1);
-    pthread_t t;
-    pthread_create(&t, NULL, sender4, NULL);
     CHECK_RC(cellFiberPpuRunFibers(s), CELL_OK);
-    CHECK(sender_done && woke4);                 /* RunFibers waited for the signal instead of returning */
-    pthread_join(t, NULL);
+    CHECK(woke4 == 0);                           /* it waits, and RunFibers came back */
+    for (int i = 1; i <= 3; i++) {
+        CHECK_RC(cellFiberPpuSendSignal(FIBER(waiter4), NULL), CELL_OK);
+        CHECK(woke4 == i - 1);                   /* a signal only makes it ready */
+        CHECK_RC(cellFiberPpuRunFibers(s), CELL_OK);
+        CHECK(woke4 == i);
+    }
     CHECK(join_status(waiter4) == 4);
     CHECK_RC(cellFiberPpuFinalizeScheduler(s), CELL_OK);
-    printf("[case thread signal] ok\n");
+    printf("[case signal between runs] ok\n");
 }
-#endif
 
 /* ---------------------------------------------------------------------------
  * Case 5: errors
@@ -453,9 +443,7 @@ int main(void)
     case_order();
     case_signal_pingpong();
     case_join_exit_yield_self();
-#ifndef _WIN32
-    case_signal_from_thread();
-#endif
+    case_signal_between_runs();
     case_errors();
 
     printf("=== RESULT: %s (fails=%d) ===\n", g_fails ? "FAIL" : "PASS", g_fails);

@@ -1036,6 +1036,13 @@ s32 _sys_heap_free(sys_heap_t heap, void* ptr)
  * PRX utilities
  * -----------------------------------------------------------------------*/
 
+/* A program exporting a library of its own to the PRX modules it loads. The HLE modules import nothing from it. */
+s32 sys_prx_register_library(u32 library)
+{
+    (void)library;
+    return CELL_OK;
+}
+
 s32 sys_prx_exitspawn_with_level(void)
 {
     printf("[sysPrxForUser] sys_prx_exitspawn_with_level() - no-op\n");

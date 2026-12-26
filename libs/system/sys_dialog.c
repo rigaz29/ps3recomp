@@ -30,6 +30,8 @@ static void sleep_ms(unsigned ms)
 #endif
 
 /* The pad's buttons as cellPad packs them: (DIGITAL2 << 8) | DIGITAL1. */
+#define BTN_UP     0x0010u
+#define BTN_DOWN   0x0040u
 #define BTN_LEFT   0x0080u
 #define BTN_RIGHT  0x0020u
 #define BTN_CIRCLE 0x2000u
@@ -56,6 +58,7 @@ static int s_asking;             /* a question is being asked: the next waits */
 static int s_hold;               /* answered, but the pad is still held: the title gets it once it is let go */
 
 void ps3_sysdlg_drawn(void) { s_drawn = 1; }
+int ps3_sysdlg_can_ask(void) { return s_drawn; }
 
 /* Up, or just answered with the pad still held: the button that answered is the system's, and would otherwise
  * reach the title the moment the question went (a Back held a moment longer took God of War: Ascension's profiles
@@ -122,7 +125,8 @@ int ps3_sysdlg_ask(const PS3SysDialog* d, int cancel)
         if (a >= 0) break;
         sleep_ms(10);
     }
-    printf("[sysdlg] answered: %s\n", s_d.choice[a]);
+    printf("[sysdlg] answered: %s\n", a == PS3_SYSDLG_PREV ? "the one before" : a == PS3_SYSDLG_NEXT ? "the next one" :
+           s_d.choice[a]);
     __atomic_store_n(&s_asking, 0, __ATOMIC_RELEASE);
     return a;
 }
@@ -148,6 +152,8 @@ void ps3_sysdlg_pad(uint32_t b, int lx)
                 if (s_d.focus != 0) { s_d.focus = 0; s_rev++; }
             } else if ((press & BTN_RIGHT) || moved > 0) {
                 if (s_d.focus != 1) { s_d.focus = 1; s_rev++; }
+            } else if (s_d.pages && (press & (BTN_UP | BTN_DOWN))) {
+                s_answer = (press & BTN_UP) ? PS3_SYSDLG_PREV : PS3_SYSDLG_NEXT;
             } else if (press & enter) {
                 s_answer = s_d.focus;
             } else if (press & back) {
@@ -172,6 +178,10 @@ int ps3_sysdlg_key(int vk)
             break;
         case 0x27:   /* VK_RIGHT */
             if (s_d.focus != 1) { s_d.focus = 1; s_rev++; }
+            break;
+        case 0x26:   /* VK_UP */
+        case 0x28:   /* VK_DOWN */
+            if (ready && s_d.pages) s_answer = vk == 0x26 ? PS3_SYSDLG_PREV : PS3_SYSDLG_NEXT;
             break;
         case 0x0D:   /* VK_RETURN */
         case 0x20:   /* VK_SPACE */

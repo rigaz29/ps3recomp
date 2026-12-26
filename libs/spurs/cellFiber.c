@@ -59,9 +59,8 @@ extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 /* ---------------------------------------------------------------------------
  * State
  *
- * One lock covers all of it, and one condition variable wakes everyone who waits on it: a RunFibers loop with nothing
- * to run (its fibers wait for a signal another thread sends), and JoinFiber callers outside any fiber. Guest
- * addresses name fibers and schedulers, never host pointers, so a waiter that wakes after FinalizeScheduler finds the
+ * One lock covers all of it, and one condition variable wakes everyone who waits on it: the JoinFiber
+ * callers outside any fiber. Guest addresses name fibers and schedulers, never host pointers, so a waiter that wakes after FinalizeScheduler finds the
  * object gone instead of freed memory.
  * -----------------------------------------------------------------------*/
 
@@ -153,14 +152,6 @@ static Fiber* pick_runnable(const Sched* s)
             best = f;
     }
     return best;
-}
-
-/* Every fiber of the scheduler has ended (or it has none). */
-static int all_done(const Sched* s)
-{
-    for (const Fiber* f = s_fibers; f; f = f->next)
-        if (f->sched == s && f->state != F_DONE) return 0;
-    return 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -430,11 +421,10 @@ s32 cellFiberPpuRunFibers(CellFiberPpuScheduler* scheduler)
 
     for (;;) {
         Fiber* f = pick_runnable(s);
-        if (!f) {
-            if (all_done(s)) break;
-            WAIT();              /* its fibers wait for a signal, or a join, that another thread delivers */
-            continue;
-        }
+        /* Nothing to run: its fibers have ended, or wait for a signal or a join. The caller goes on, and calls again
+         * when it has sent one. Waiting here instead hung God of War Origins Collection, whose main thread is the one
+         * that signals: SendSignal, RunFibers, and on with the frame. */
+        if (!f) break;
         f->state = F_RUNNING;
         UNLOCK();
 

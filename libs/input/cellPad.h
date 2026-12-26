@@ -229,6 +229,9 @@ void ps3_pad_settings_changed(void);
  * as in CellPadData), on the title's thread. Not 0: the title gets a pad at rest instead. NULL: no filter. */
 typedef int (*ps3_pad_filter_fn)(const u16* button);
 void ps3_pad_set_filter(ps3_pad_filter_fn fn);
+/* While the port holds the title still, which then reads no pad: reads port 0 for the filter. After the title's
+ * cellPadInit; any thread. */
+void ps3_pad_filter_read(void);
 
 /* The virtual-key code of the first key [keyboard] has for one of its lines
  * ("cross", "l1", "lstick_up"...), 0 for none (Windows). */
@@ -238,6 +241,14 @@ int ps3_pad_key_of(const char* line);
  * in out the first one's name and what reads it ("... (XInput)", "... (SDL3)"),
  * as input.api = api would have it (NULL: as the setting has it). Only looks. */
 int ps3_pad_host_describe(const char* api, char* out, size_t n);
+
+/* For a port's own window, in a process that runs no title (Windows): how many
+ * controllers there are, the buttons held on any of them (CELL_PAD_CTRL_*, the
+ * left stick as the d-pad) and the kind of the one in use (PS3_PAD_KIND_*).
+ * One thread, up to every few ms; close lets go of what it opened, and the next
+ * read opens it again. */
+int ps3_pad_controllers_read(u16* buttons, int* kind);
+void ps3_pad_controllers_close(void);
 
 #ifdef __cplusplus
 }

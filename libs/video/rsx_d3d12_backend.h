@@ -59,8 +59,22 @@ int rsx_d3d12_backend_gpu_stuck(void);
  * for none. Before rsx_d3d12_backend_init. */
 void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr);
 
+/* Another constant some of the title's programs have the same matrix at, up to four: a shadow laid over what the scene
+ * drew. The upscaler moves the scene by parts of a pixel, and what is drawn over it has to move along or fails its depth
+ * test here and there. Looked for only in programs that read neither the camera register nor the flat one. Before init. */
+void rsx_d3d12_backend_camera_also(int reg);
+
 /* A line of the game's own at the foot of the stats panel: fn writes it and returns its length, 0 for none. */
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
+
+/* The port's own panel for display.show_fps = overlay, in place of the neon one. Called about ten times a second on a
+ * thread of its own with room for max_w x max_h pixels, rows pitch pixels apart: premultiplied, red in the lowest byte.
+ * lines is the picture's height, to be scaled by; frame_ms the last frames' times, the oldest first. It gives its size and
+ * how far from the top right corner it goes, and returns 0 when there is nothing to show. Before init. */
+typedef struct { double fps, ms; const float* frame_ms; int frames; } rsx_overlay_frames;
+typedef int (*rsx_overlay_paint)(u32* rgba, int pitch, int max_w, int max_h, int lines, const rsx_overlay_frames* f,
+                                 int* w, int* h, int* margin);
+void rsx_d3d12_backend_overlay_painter(rsx_overlay_paint fn);
 
 /* A message at the top left for two seconds, as F11 and F12 give; any thread. msg stays the caller's (a literal). */
 void rsx_d3d12_backend_toast(const char* msg);
@@ -90,13 +104,30 @@ int rsx_d3d12_backend_live(const char* section, const char* key);
 void rsx_d3d12_backend_trophy(const char* caption, const char* name, int grade,
                               const unsigned char* icon, int w, int h);
 
+/* What a system question's hint calls the pad's cross and circle, UTF-8 and short ("A", "Space"), for a port that shows the
+ * buttons of the controller or keyboard in use; NULL for their signs. Any thread, any time. */
+void rsx_d3d12_backend_dialog_buttons(const char* cross, const char* circle);
+
 /* How much wider than the title's 16:9 the picture is to be: 1 unless display.ultrawide is on and the monitor the game is on
  * (or display.window_size, windowed) is wider. */
 float rsx_d3d12_backend_wide_ratio(void);
 
+/* display.ultrawide, a title whose 2D goes through a flat matrix of its own, not through its camera: the vertex constant
+ * that matrix starts at, and the one of each piece's own matrix before it, or -1. The backend then keeps the 2D in the 16:9
+ * in the middle. Before init, or not at all. */
+void rsx_d3d12_backend_flat_register(int reg, int local_reg);
+
 /* Where the game's window opens: on the monitor with this point on it (a launcher's window, say), given before the window is
  * made; centred in its work area, or covering it borderless. Without one, Windows places the window. */
 void rsx_d3d12_backend_open_on(int x, int y);
+
+/* The window covers its whole monitor, as F11 and Alt+Enter switch it; any thread. */
+int  rsx_d3d12_backend_borderless(void);
+void rsx_d3d12_backend_set_borderless(int on);
+
+/* Before init: 1 gives the window a thread of its own, so that holding or dragging its title bar does not stop the
+ * thread that drains and presents. rsx_d3d12_backend_pump_messages still says when it was closed. Off by default. */
+void rsx_d3d12_backend_window_thread(int on);
 /* That monitor's rectangle and work area, left, top, right, bottom in pixels: 1, or 0 when no point was given. */
 int rsx_d3d12_backend_open_monitor(int monitor[4], int work[4]);
 

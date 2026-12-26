@@ -109,7 +109,7 @@ static s32 raw_type_to_sdk(u8 rawType)
  * that wants a hash; nothing has needed even two.
  * -----------------------------------------------------------------------*/
 #define PAMF_MAX_READERS 8
-static struct { u32 ea; int in_use; CellPamfReader r; } s_readers[PAMF_MAX_READERS];
+static struct { u32 ea; int in_use; CellPamfReader r; int timed; u64 start, end; } s_readers[PAMF_MAX_READERS];
 
 static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
 {
@@ -129,6 +129,34 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
     return NULL;
 }
 
+/* A reader cellSail makes for a stream it has open (cellSailDescriptorCreateDatabase): there is no header in guest memory
+ * for it, only the times. */
+void cellPamf_reader_times(u32 reader_ea, u64 start, u64 end)
+{
+    int free_slot = -1;
+    for (int i = 0; i < PAMF_MAX_READERS; i++) {
+        if (s_readers[i].in_use && s_readers[i].ea == reader_ea) { free_slot = i; break; }
+        if (!s_readers[i].in_use && free_slot < 0) free_slot = i;
+    }
+    if (!reader_ea || free_slot < 0) return;
+    memset(&s_readers[free_slot], 0, sizeof s_readers[free_slot]);
+    s_readers[free_slot].ea = reader_ea;
+    s_readers[free_slot].in_use = s_readers[free_slot].timed = 1;
+    s_readers[free_slot].start = start;
+    s_readers[free_slot].end = end;
+}
+
+static int pamf_times(u32 reader_ea, u64* start, u64* end)
+{
+    for (int i = 0; i < PAMF_MAX_READERS; i++)
+        if (s_readers[i].in_use && s_readers[i].timed && s_readers[i].ea == reader_ea) {
+            *start = s_readers[i].start;
+            *end = s_readers[i].end;
+            return 1;
+        }
+    return 0;
+}
+
 /* --------------------------------------------------------------------------- 
  * Reader lifecycle
  * -----------------------------------------------------------------------*/
@@ -136,6 +164,8 @@ static CellPamfReader* pamf_host(CellPamfReader* guest_ea)
 s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
                               u32 pamfSize, u32 attribute)
 {
+    for (int i = 0; i < PAMF_MAX_READERS; i++)
+        if (s_readers[i].ea == (u32)(uintptr_t)reader) s_readers[i].timed = 0;
     reader = pamf_host(reader);
     (void)attribute;
 
@@ -186,6 +216,11 @@ s32 cellPamfReaderInitialize(CellPamfReader* reader, void* pamfAddr,
 
 s32 cellPamfReaderGetPresentationStartTime(CellPamfReader* reader, u64* startTime)
 {
+    u64 first, last;
+    if (startTime && pamf_times((u32)(uintptr_t)reader, &first, &last)) {
+        vm_write64((u32)(uintptr_t)startTime, first);
+        return CELL_OK;
+    }
     reader = pamf_host(reader);
     if (!reader || !startTime)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;
@@ -197,6 +232,11 @@ s32 cellPamfReaderGetPresentationStartTime(CellPamfReader* reader, u64* startTim
 
 s32 cellPamfReaderGetPresentationEndTime(CellPamfReader* reader, u64* endTime)
 {
+    u64 first, last;
+    if (endTime && pamf_times((u32)(uintptr_t)reader, &first, &last)) {
+        vm_write64((u32)(uintptr_t)endTime, last);
+        return CELL_OK;
+    }
     reader = pamf_host(reader);
     if (!reader || !endTime)
         return (s32)CELL_PAMF_ERROR_INVALID_ARG;

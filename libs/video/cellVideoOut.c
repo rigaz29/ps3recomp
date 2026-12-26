@@ -242,6 +242,17 @@ s32 cellVideoOutGetNumberOfDevice(u32 videoOut)
     return 0;
 }
 
+/* The display's diagonal in inches, a float, which the player types into the console for stereo 3D. Without one the
+ * firmware answers this and leaves *screenSize alone. */
+s32 cellVideoOutGetScreenSize(u32 videoOut, u32 screenSize)
+{
+    if (videoOut != CELL_VIDEO_OUT_PRIMARY)
+        return CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT;
+    if (!screenSize)
+        return CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER;
+    return CELL_VIDEO_OUT_ERROR_VALUE_IS_NOT_SET;
+}
+
 /* Is (resolutionId, aspect) available on this output? Return 1 (available) for
  * the primary output. A 0 here makes the game skip its display-buffer/tile
  * setup, leaving a null render object it later dereferences. */

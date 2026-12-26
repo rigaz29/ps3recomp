@@ -25,6 +25,7 @@ typedef struct PS3SysDialog {
     int  nlines;
     char choice[2][32];                              /* "Yes", "No" */
     int  focus;                                      /* the choice the cursor is on */
+    int  pages;                                      /* one of several: up and down answer PS3_SYSDLG_PREV and _NEXT */
     int  enter_circle;                               /* circle chooses, cross goes back (input.enter_button) */
     int  iw, ih;                                     /* the picture, 0 for none */
     unsigned char icon[PS3_SYSDLG_ICON_W * PS3_SYSDLG_ICON_H * 4];   /* straight-alpha RGBA, iw x ih */
@@ -33,6 +34,10 @@ typedef struct PS3SysDialog {
 /* Ask d, and wait for the answer: the index of the choice taken, 0 or 1; going back takes `cancel`. With nothing
  * to draw the question (no ps3_sysdlg_drawn), `cancel` at once. One question at a time: a second waits. */
 int ps3_sysdlg_ask(const PS3SysDialog* d, int cancel);
+#define PS3_SYSDLG_PREV 2
+#define PS3_SYSDLG_NEXT 3
+/* Whether something draws the questions. */
+int ps3_sysdlg_can_ask(void);
 
 /* The renderer: it draws the questions. */
 void ps3_sysdlg_drawn(void);

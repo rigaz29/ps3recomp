@@ -142,6 +142,9 @@ void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 static u32 s_vp_branch_bits = 0;   /* SET_TRANSFORM_BRANCH_BITS, tested by BRB/CLB */
 void rsx_vp_set_branch_bits(u32 bits) { s_vp_branch_bits = bits; }
 
+static int s_vp_branch_dynamic = 0;   /* the bits read from vp_branch, not baked in */
+void rsx_vp_set_branch_dynamic(int on) { s_vp_branch_dynamic = on; }
+
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
@@ -151,6 +154,19 @@ int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes)
         if (rd_le(ucode + off + 12) & 1u) break;          /* D3.end */
     }
     return 0;
+}
+
+u32 rsx_vp_branch_bit_mask(const u8* ucode, u32 max_bytes)
+{
+    u32 mask = 0;
+    if (!ucode) return 0;
+    for (u32 off = 0; off + 16 <= max_bytes; off += 16) {
+        const u32 sca_op = (rd_le(ucode + off + 4) >> 27) & 0x1Fu;
+        const u32 d3 = rd_le(ucode + off + 12);
+        if (sca_op == 0x11 || sca_op == 0x12) mask |= 1u << ((d3 >> 23) & 0x1Fu);
+        if (d3 & 1u) break;                               /* D3.end */
+    }
+    return mask;
 }
 
 /* BRA BRI CAL CLI RET BRB CLB (scalar opcodes). */
@@ -523,7 +539,15 @@ static int rsx_vp_decompile_impl(
                  * the caller keys the program on them. */
                 const u32 bit = (s_vp_branch_bits >> ((d3 >> 23) & 0x1Fu)) & 1u;
                 const int taken = bit == ((d3 >> 28) & 1u);
-                if (!taken)
+                char dyn[48];
+                snprintf(dyn, sizeof dyn, "((vp_branch >> %u) & 1u) == %uu", (d3 >> 23) & 0x1Fu, (d3 >> 28) & 1u);
+                if (s_vp_branch_dynamic && sca_op == 0x11)
+                    snprintf(flow_term, sizeof flow_term, "        _pc = %s ? %u : %d;\n", dyn, tgt, next);
+                else if (s_vp_branch_dynamic)
+                    snprintf(flow_term, sizeof flow_term,
+                             "        if (%s) { _cs[_csp] = %d; _csp = min(_csp + 1, 7); _pc = %u; } else _pc = %d;\n",
+                             dyn, next, tgt, next);
+                else if (!taken)
                     snprintf(flow_term, sizeof flow_term, "        _pc = %d;\n", next);
                 else if (sca_op == 0x11)
                     snprintf(flow_term, sizeof flow_term, "        _pc = %u;\n", tgt);
@@ -622,8 +646,10 @@ static int rsx_vp_decompile_impl(
          * pre-mapped by the harness to D3D clip space:
          *   ndc.xyz = clip.xyz * vp_posscale.xyz + clip.w * vp_posoffset.xyz */
         "cbuffer VPConst : register(b0) {\n"
-        "    float4 vp_c[512];\n"
-        "    float4 vp_posscale;\n"
+        "    float4 vp_c[512];\n");
+    emit(&o, s_vp_branch_dynamic && rsx_vp_uses_branch_bits(ucode, max_bytes)
+        ? "    float3 vp_posscale; uint vp_branch;\n" : "    float4 vp_posscale;\n");
+    emit(&o,
         "    float4 vp_posoffset;\n"
         "};\n"
         /* NV vertex programs multiply by the legacy rule: 0 times anything,

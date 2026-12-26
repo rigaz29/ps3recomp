@@ -59,6 +59,11 @@ int rsx_d3d12_backend_gpu_stuck(void);
  * for none. Before rsx_d3d12_backend_init. */
 void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr);
 
+/* Another constant some of the title's programs have the same matrix at, up to four: a shadow laid over what the scene
+ * drew. The upscaler moves the scene by parts of a pixel, and what is drawn over it has to move along or fails its depth
+ * test here and there. Looked for only in programs that read neither the camera register nor the flat one. Before init. */
+void rsx_d3d12_backend_camera_also(int reg);
+
 /* A line of the game's own at the foot of the stats panel: fn writes it and returns its length, 0 for none. */
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
 

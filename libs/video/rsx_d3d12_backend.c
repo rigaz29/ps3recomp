@@ -630,6 +630,7 @@ typedef struct {
     ID3DBlob* vs;
     int uses_c03;
     int uses_cam;           /* reads the title's camera (rsx_d3d12_backend_camera_register) */
+    int uses_also;          /* or the same matrix at another constant (rsx_d3d12_backend_camera_also) */
     int uses_flat;          /* reads its flat matrix (rsx_d3d12_backend_flat_register) */
     int uses_prev;          /* and last frame's: it draws what moves */
     char* hlsl;             /* the decompiled source, for vp_vs_raw */
@@ -1207,6 +1208,7 @@ static double s_fg_last;
 /* What it takes from a frame, as the batch is recorded and replayed. */
 static struct {
     int cam_reg;                /* the vertex constant the world-to-clip matrix starts at, or -1 */
+    int also[4], also_n;        /* where other programs have the same matrix (rsx_d3d12_backend_camera_also) */
     int prev_reg, prev_attr;    /* last frame's, and the attribute of a vertex's last position */
     int cam_ok;                 /* this frame has a 3D scene: a camera, and */
     float cam[16], z_scale, z_offset;
@@ -1243,6 +1245,11 @@ void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr)
     s_fg.cam_reg = reg;
     s_fg.prev_reg = prev_reg;
     s_fg.prev_attr = prev_attr;
+}
+
+void rsx_d3d12_backend_camera_also(int reg)
+{
+    if (s_fg.also_n < 4) s_fg.also[s_fg.also_n++] = reg;
 }
 
 void rsx_d3d12_backend_flat_register(int reg, int local_reg)
@@ -5877,7 +5884,7 @@ static void bb_resize(void)
     if (!w || !h) return;
     /* FSR 3 takes no render larger than the display: a view made smaller than the render
      * keeps a swap chain that big, and the flip stretches it down. */
-    if (RS_ON && (s_fg_mode || s_up.want)) {
+    if (s_fg_mode || s_up.want) {
         if (w < s_d3d.pw) w = s_d3d.pw;
         if (h < s_d3d.ph) h = s_d3d.ph;
     }
@@ -9982,6 +9989,11 @@ static int vp_get_vs(const rsx_state* st)
       s_d3d.vp_vs[slot].uses_cam = s_fg.cam_reg >= 0 && strstr(hlsl, k) != NULL;
       snprintf(k, sizeof k, "vp_c[%d]", s_flat_reg);
       s_d3d.vp_vs[slot].uses_flat = s_flat_reg >= 0 && !s_d3d.vp_vs[slot].uses_cam && strstr(hlsl, k) != NULL;
+      s_d3d.vp_vs[slot].uses_also = 0;
+      for (int i = 0; i < s_fg.also_n && !s_d3d.vp_vs[slot].uses_cam && !s_d3d.vp_vs[slot].uses_flat; i++) {
+          snprintf(k, sizeof k, "vp_c[%d]", s_fg.also[i]);
+          if (strstr(hlsl, k)) s_d3d.vp_vs[slot].uses_also = 1;
+      }
       snprintf(k, sizeof k, "vp_c[%d]", s_fg.prev_reg);
       s_d3d.vp_vs[slot].uses_prev = s_fg.prev_reg >= 0 && strstr(hlsl, k) != NULL; }
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
@@ -14741,7 +14753,8 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         if (cam && s_rec_hud) s_rec_hud_cam++;
         /* The upscaler's jitter, on what draws the scene at any of its sizes (a shadow atlas is not 16:9), and not
          * on the HUD or a menu: s_rec_hud. */
-        if (s_up.ready && cam && !s_rec_hud && s_rec_scene_last && dr->rt_w * 9u == dr->rt_h * 16u) {
+        const int also = dr && dr->zeta_off && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_also;
+        if (s_up.ready && (cam || also) && !s_rec_hud && s_rec_scene_last && dr->rt_w * 9u == dr->rt_h * 16u) {
             vpx[4] += s_up.cx;
             vpx[5] += s_up.cy;
         }

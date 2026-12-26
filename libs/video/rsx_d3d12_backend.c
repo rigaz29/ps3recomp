@@ -9507,11 +9507,11 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                         r->sc_x, r->sc_y, r->sc_w, r->sc_h);
             else {
                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
-                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX cull=%u\n",
+                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X at=%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX cull=%u\n",
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend,
-                        (r->fp_ctrl & FP_CTRL_SRGB_OUT) ? 1 : 0, r->blend_key,
+                        (r->fp_ctrl & FP_CTRL_SRGB_OUT) ? 1 : 0, r->blend_key, r->alpha_ctl,
                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw, r->surf_a,
                         r->sc_x, r->sc_y, r->sc_w, r->sc_h, r->zeta_off, (unsigned long long)r->zs_key, r->cull);
                 if (r->dbt) {
@@ -9634,7 +9634,18 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
           if (len && len <= (64ul << 20)) {
               snprintf(path, sizeof path, "%s/mem_%08lX.bin", dir, ea);
               FILE* f = fopen(path, "wb");
-              if (f) { fwrite(vm_base + ea, 1, len, f); fclose(f); }
+              if (f) {
+                  /* A piece at a time, zeros for what is not committed: one fwrite of a range with a hole writes none. */
+                  static u8 piece[0x10000];
+                  for (unsigned long at = 0; at < len; at += sizeof piece) {
+                      const SIZE_T want = len - at < sizeof piece ? len - at : sizeof piece;
+                      SIZE_T got = 0;
+                      memset(piece, 0, sizeof piece);
+                      ReadProcessMemory(GetCurrentProcess(), vm_base + ea + at, piece, want, &got);
+                      fwrite(piece, 1, want, f);
+                  }
+                  fclose(f);
+              }
           }
           e = (*end == ',') ? end + 1 : NULL;
       } }
@@ -11108,6 +11119,7 @@ static void batch_overflow_note(u32 records, u32 slots)
  * depth clipping (bit 1); and MRT 1-3's colour masks and blend enables. The
  * switches RSX_DEPTH_CLIP=0 and RSX_MRT_MASK=0 keep the old behaviour. */
 static int dbt_ready(void);
+#define PSO_EXT_LINES 4u   /* the draw is a line list */
 static u32 rsx_pso_ext(const D3D12DrawRecord* dr)
 {
     static int clip = -1;
@@ -11116,6 +11128,7 @@ static u32 rsx_pso_ext(const D3D12DrawRecord* dr)
     u32 e = 0;
     if (dr->dbt && dbt_ready()) e |= 1u;
     if (clip && (dr->zmm & 1u)) e |= 2u;
+    if (dr->topology == RSX_TOPOLOGY_LINES) e |= PSO_EXT_LINES;
     return e;
 }
 static u32 rsx_pso_mrt(const D3D12DrawRecord* dr)
@@ -12616,7 +12629,8 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     pd.BlendState.RenderTarget[0].BlendOpAlpha   = (blend & 1) ? (D3D12_BLEND_OP)((blend >> 24) & 0x7) : D3D12_BLEND_OP_ADD;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     pd.SampleMask = UINT_MAX;
-    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.PrimitiveTopologyType = (ext & PSO_EXT_LINES) ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                                     : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pd.NumRenderTargets = (UINT)nrt;
     for (int _r = 0; _r < nrt; _r++) {
         pd.RTVFormats[_r] = rtfmt;
@@ -12812,6 +12826,28 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
  *
  * out[] arrives in the crossbar's field order A,R,G,B; D3D12 wants
  * destR | destG<<3 | destB<<6 | destA<<9 | valid<<12. */
+/* The guest texture formats this backend uploads (format byte less LN and UN); depth textures come from the depth
+ * surfaces (tex_reads_depth). d3d12_bind_texture keeps the texture a unit had when the title binds one of another
+ * format, so what is missing here draws with the wrong picture, not with none. */
+static int tex_fmt_taken(u32 bf)
+{
+    switch (bf) {
+    case 0x81:                         /* B8 */
+    case 0x85:                         /* A8R8G8B8 */
+    case 0x86: case 0x87: case 0x88:   /* DXT1/23/45 */
+    case 0x8B:                         /* G8B8: LBP's font atlas */
+    /* One- and two-channel 16/32-bit formats rsx_texture_layout decodes: X16 (God of War: Ascension's 256x256 font
+     * atlas -- without it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and Y16_X16_FLOAT (its post-process
+     * intermediates). */
+    case 0x94: case 0x95: case 0x9C: case 0x9F:
+    case 0x9A:                         /* W16Z16Y16X16 half-float: RTT intermediates */
+    case 0x9E:                         /* D8R8G8B8: every opaque texture of God of War II's levels */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
 {
     u8 out[4];
@@ -15597,9 +15633,7 @@ static void rsx_census_bind(u32 fmt, u32 mips)
 static void rsx_census_null(u32 fmt, u32 off)
 {
     const u32 bf = fmt & 0x9Fu;
-    const int taken = bf == 0x81 || bf == 0x85 || bf == 0x8B || (bf >= 0x86 && bf <= 0x88) ||
-                      bf == 0x9A || bf == 0x94 || bf == 0x95 || bf == 0x9C || bf == 0x9F;
-    s_cen_null[fmt & 0xFFu][!off ? 0 : (!taken ? 1 : 2)]++;
+    s_cen_null[fmt & 0xFFu][!off ? 0 : (!tex_fmt_taken(bf) ? 1 : 2)]++;
 }
 extern void rsx_fp_census_print(void);
 static void rsx_census_present(void)
@@ -18597,10 +18631,14 @@ static void rf_open(void)
     /* DRAW_LIMIT=<N>: keep only the first N recorded ops this frame. The duck's
      * draws are ops 00..~03 of every frame, so a small limit shows the ducks
      * alone -- separating "the ducks never rasterize" from "later geometry is
-     * painted over them". Diagnostic only. */
-    { static int lim = -1;
-      if (lim < 0) { const char* e = getenv("DRAW_LIMIT"); lim = e ? atoi(e) : 0; }
-      if (lim > 0 && s_d3d.draw_count > (u32)lim) s_d3d.draw_count = (u32)lim; }
+     * painted over them". Diagnostic only.
+     * DRAW_LIMIT=<N>:<step>: the captured frames only (RSX_CAP), <step> more ops in each than in the one before, so
+     * one run shows a scene being built. */
+    { static int lim = -1, step = 0;
+      if (lim < 0) { const char* e = getenv("DRAW_LIMIT"); const char* c = e ? strchr(e, ':') : NULL;
+                     lim = e ? atoi(e) : 0; step = c ? atoi(c + 1) : 0; }
+      const u32 l = !step ? (u32)lim : cap_due() ? (u32)lim + s_cap_done * (u32)step : 0;
+      if (l > 0 && s_d3d.draw_count > l) s_d3d.draw_count = l; }
 
     /* DRAW_SKIP_TEX=<hex raw offset>: drop every op binding that texture on
      * unit 0. The ducks sit behind the water's slab geometry, so removing the
@@ -19021,9 +19059,7 @@ static void rf_prepass(u32 from, u32 to)
                 /* The formats d3d12_bind_texture records. A half-float one
                  * that is not a render target found above is guest data too. */
                 if (dr->tex[_u].off &&
-                    (_bf == 0x81 || _bf == 0x85 || _bf == 0x8B ||
-                     (_bf >= 0x86 && _bf <= 0x88) || _bf == 0x9A ||
-                     _bf == 0x94 || _bf == 0x95 || _bf == 0x9C || _bf == 0x9F)) {
+                    tex_fmt_taken(_bf)) {
                     double _tt = perf_on() ? perf_now() : 0.0;
                     int _cube = dr->tex[_u].cube && dr_cube_tex_on();
                     const int _vol = !_cube && dr_unit_vol(dr, _u);
@@ -19657,6 +19693,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     zq_draw_lost();
                     s_sj_stat_skipped++; s_hl_skipped++; continue;
                 }
+                if (!dpso && dr->topology == RSX_TOPOLOGY_LINES) { zq_draw_lost(); continue; }   /* it draws triangles */
                 if (dr->raw && !dpso) { zq_draw_lost(); continue; }   /* the base pipeline reads the input layout */
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
@@ -19874,6 +19911,11 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     }
                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
                         dr->index_count, 1, dr->ib_first, (INT)(dr->vb_byte_offset / 256), 0);
+                } else if (dr->topology == RSX_TOPOLOGY_LINES) {
+                    s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+                    s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
+                        dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
+                    s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 } else
                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
@@ -23633,12 +23675,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
      * Geometry already in clip space with no VP -- flOw's injected scene -- must
      * go down the fixed-function passthrough below instead. */
     if ((primitive == RSX_PRIMITIVE_TRIANGLES || primitive == RSX_PRIMITIVE_TRIANGLE_STRIP
-         || primitive == RSX_PRIMITIVE_TRIANGLE_FAN) &&
+         || primitive == RSX_PRIMITIVE_TRIANGLE_FAN || primitive == RSX_PRIMITIVE_LINES) &&
         s_d3d.vp_vb_mapped && s_d3d.vp_root_sig &&
         s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16) {
+        /* Lines (God of War II's sparks) are a list too, converted on the CPU: the raw path writes triangles' indices.
+         * A batch holds whole lines, so none is merged with the one before. One pixel wide, whatever the title set. */
+        const int lines = primitive == RSX_PRIMITIVE_LINES;
+        if (lines && (count &= ~1u) == 0) return;
         u32 rec = s_d3d.vp_vb_offset;
         const u32 ib0 = s_d3d.vp_ib_offset, seg0 = s_seg_n;
-        const int list = primitive == RSX_PRIMITIVE_TRIANGLES, fan = primitive == RSX_PRIMITIVE_TRIANGLE_FAN;
+        const int list = lines || primitive == RSX_PRIMITIVE_TRIANGLES, fan = primitive == RSX_PRIMITIVE_TRIANGLE_FAN;
         const u32 origin = list ? first : strip_origin(s_d3d.current_rsx_state, first, count, fan, 0);
         /* A batch in the middle of another path's list stays on that path, as in d3d12_draw_indexed. */
         const D3D12DrawRecord* last = s_d3d.draw_count ? &s_d3d.draws[s_d3d.draw_count - 1] : NULL;
@@ -23646,7 +23692,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             last->begin_epoch == s_d3d.current_rsx_state->begin_epoch;
         u32 emitted = 0;
         int raw_used = 0;
-        if (arrays_raw_on(s_d3d.current_rsx_state) && (!mid_stream || last->raw)) {
+        if (!lines && arrays_raw_on(s_d3d.current_rsx_state) && (!mid_stream || last->raw)) {
             const int cont = list && raw_can_continue(first);
             emitted = upload_arrays_vp_raw(s_d3d.current_rsx_state, primitive, origin, first, count, cont);
             raw_used = emitted != 0;
@@ -23690,7 +23736,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             dr->vb_byte_offset = rec;
             dr->vertex_count   = emitted;
             rec_arrays_raw(dr, raw_used, ib0, seg0, emitted);
-            dr->topology       = RSX_TOPOLOGY_TRIANGLES;
+            dr->topology       = lines ? RSX_TOPOLOGY_LINES : RSX_TOPOLOGY_TRIANGLES;
             dr->textured       = s_d3d.tex_bound;
             dr->is_vp          = 1;
             dr->fp_addr = s_d3d.current_rsx_state ? s_d3d.current_rsx_state->shader_program : 0;
@@ -23752,6 +23798,19 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
         return;
     }
     s_d3d.merge_prev_draw = 0;   /* any other primitive breaks the stream */
+
+    /* What follows draws clip-space vertices to the display, the vertex program and the target left out. For a draw
+     * into an offscreen surface that is no picture of it, and a record on the display has the batch shown at the next
+     * flip whether its frame is done or not: God of War II's sparks (lines, before the path above had them) made
+     * black frames of a fight. */
+    if (s_d3d.current_rsx_state && s_d3d.current_rsx_state->vp_ucode_bytes >= 16 &&
+        current_rt_off(NULL, NULL, NULL) != 0) {
+        static int said;
+        if (PS3_LOG_FIRST(said, 4))
+            fprintf(stderr, "[D3D12] draw_arrays: prim=%u into an offscreen surface is not drawn (%u vertices)%c",
+                    primitive, count, 10);
+        return;
+    }
 
     u32 topo = (u32)rsx_primitive_topology(primitive);
     if (topo == RSX_TOPOLOGY_UNSUPPORTED) {
@@ -24106,15 +24165,7 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
     if (s_units < 0) { const char* e = getenv("D3D12_TEX_UNITS"); s_units = e ? atoi(e) : VP_TEX_UNITS;
                        if (s_units > VP_TEX_UNITS) s_units = VP_TEX_UNITS; }
     if ((int)unit < s_units &&
-        (base_fmt == 0x81 /* B8 */ || base_fmt == 0x85 /* A8R8G8B8 */ ||
-         base_fmt == 0x8B /* G8B8: LBP's font atlas */ ||
-         (base_fmt >= 0x86 && base_fmt <= 0x88) /* DXT1/23/45 */ ||
-         base_fmt == 0x9A /* W16Z16Y16X16 half-float: RTT intermediates */ ||
-         /* One- and two-channel 16/32-bit formats rsx_texture_layout already
-          * decodes: X16 (God of War: Ascension's 256x256 font atlas -- without
-          * it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and
-          * Y16_X16_FLOAT (its post-process intermediates). */
-         base_fmt == 0x94 || base_fmt == 0x95 || base_fmt == 0x9C || base_fmt == 0x9F ||
+        (tex_fmt_taken(base_fmt) ||
          /* Depth textures, read from the depth surface at their offset
           * (dr_tex_depth_fmt): God of War: Ascension's shadow maps. Dropped,
           * the unit kept the texture bound before. */

@@ -433,6 +433,23 @@ static int y16_exact_on(void)
     if (on < 0) { const char* e = getenv("RSX_Y16_EXACT"); on = e ? atoi(e) : 1; }
     return on;
 }
+
+/* RSX_Y16_EDGE (default 1): a coordinate on the edge of two texels of a point-sampled Y16_X16 copy takes the
+ * upper one, as with a texture unit that rounds coordinates to 1/256 texel first (NVIDIA's do). Without it the
+ * last bit of the program's own arithmetic decides, and that depends on whether the driver fuses a product and
+ * a sum. God of War: Ascension's luminance chain ends in 20 samples on such edges; one row of them
+ * (v = 0.5 - 1.5/9) was read one texel up, over the horizon: chapter 20's first view measured 0.8 where RPCS3
+ * has 0.5, and was drawn 14% darker. The unit's scale adds half of that step, 1/512 texel, at the far side. */
+static void y16_edge_scale(const D3D12DrawRecord* dr, int u, float sc[2])
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_Y16_EDGE"); on = e ? atoi(e) : 1; }
+    const int cv = dr->tex_cv[u];
+    if (!on || !y16_exact_on() || cv < 0 || cv >= MAX_OFF_RTS || !dr->tex[u].w || !dr->tex[u].h) return;
+    if (((dr->tex[u].filter >> 16) & 7u) != 1u || ((dr->tex[u].filter >> 24) & 7u) != 1u) return;   /* not point */
+    sc[0] *= 1.0f + 1.0f / (512.0f * (float)dr->tex[u].w);
+    sc[1] *= 1.0f + 1.0f / (512.0f * (float)dr->tex[u].h);
+}
 static int display_rt_on(void)
 {
     static int on = -1;
@@ -19371,6 +19388,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     float* ts = (float*)((char*)s_d3d.vp_fpcb_mapped
                         + (u64)s_d3d.vp_parity * FPCB_HALF + dr->fpcb_off);
                     for (int _u = 0; _u < VP_TEX_UNITS; _u++) {
+                        y16_edge_scale(dr, _u, sc[_u]);
                         ts[_u * 4 + 0] = sc[_u][0]; ts[_u * 4 + 1] = sc[_u][1];
                         ts[_u * 4 + 2] = (float)dr_gamma_mask(dr, _u);
                         ts[_u * 4 + 3] = 0.0f;

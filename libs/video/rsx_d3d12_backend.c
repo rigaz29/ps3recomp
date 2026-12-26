@@ -23307,11 +23307,13 @@ static void surf_dbg(const rsx_state* st)
             st->surface_zeta_pitch, st->surface_format, st->shader_program, 10);
 }
 
+/* Not for vertices sent in the commands (INLINE_ARRAY): the raw path copies them from the arrays' addresses, which such a
+ * draw does not use. God of War: Ascension's full-screen passes are drawn that way, and came out black or as noise. */
 static int arrays_raw_on(const rsx_state* st)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("VTX_RAW_ARRAYS"); on = raw_on() && !(e && e[0] == '0'); }
-    if (!on || !st || !st->shader_program || st->vp_ucode_bytes < 16) return 0;
+    if (!on || g_rsx_inline || !st || !st->shader_program || st->vp_ucode_bytes < 16) return 0;
     const int vsi = vp_get_vs(st);
     return vsi >= 0 && vp_vs_raw(vsi) != NULL;
 }

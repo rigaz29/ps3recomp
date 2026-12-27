@@ -84,6 +84,15 @@ typedef struct {
 
 static VdecSlot s_vdec[MAX_VDEC];
 
+int cellVdec_playing(void)
+{
+    int on = 0;
+    VDEC_LOCK();
+    for (int i = 0; i < MAX_VDEC; i++) on |= s_vdec[i].in_use && s_vdec[i].seqStarted;
+    VDEC_UNLOCK();
+    return on;
+}
+
 /* The handle the guest sees is the slot index plus one, never 0: some
  * titles treat a 0 handle as "no decoder open".
  * Killzone 2's movie player keeps the handle as its "decoder open" flag and

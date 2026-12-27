@@ -119,6 +119,9 @@ s32 cellVdecGetPicItem(CellVdecHandle handle, const CellVdecPicItem** picItem);
 
 s32 cellVdecSetFrameRate(CellVdecHandle handle, u32 frameRateCode);
 
+/* For the port, any thread: a sequence is being decoded, so a movie runs. */
+int cellVdec_playing(void);
+
 #ifdef __cplusplus
 }
 #endif

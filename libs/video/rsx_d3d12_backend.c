@@ -279,7 +279,8 @@ typedef struct {
      * (wave's debug tiles) position quads with this, not with constants --
      * forcing full-target viewports drew every tile window-sized. */
     u32 vp_x, vp_y, vp_w, vp_h;
-    float vp_dx, vp_dy;  /* what the viewport's offset adds to its rectangle, in the guest's pixels (vp_subpixel) */
+    float vp_dx, vp_dy, vp_sx, vp_sy;  /* the viewport's transform against its rectangle: its middle moved by so many of the
+                                        * guest's pixels, its size times so much (vp_transform) */
     /* Guest scissor rect at record time (SET_SCISSOR_HORIZONTAL/VERTICAL,
      * target pixels): the RSX clips draws and clears to it. */
     u32 sc_x, sc_y, sc_w, sc_h;
@@ -9508,13 +9509,13 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                         r->sc_x, r->sc_y, r->sc_w, r->sc_h);
             else {
                 fprintf(mf, "op%03u DRAW  rt=0x%08X mrt=0x%X/0x%X/0x%X vp=%u,%u,%ux%u fp=0x%08X vs=%d "
-                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X at=%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX cull=%u vpd=%g,%g\n",
+                            "n=%u cmask=%X blend=%d srgb=%d bk=0x%X at=%X t0=0x%08X t1=0x%08X t2=0x%08X t3=0x%08X surf=0x%X sc=%u,%u,%ux%u z=0x%X zs=0x%llX cull=%u vpd=%g,%g vps=%g,%g\n",
                         d, r->rt_off, r->rt_mrt[0], r->rt_mrt[1], r->rt_mrt[2],
                         r->vp_x, r->vp_y, r->vp_w, r->vp_h,
                         r->fp_addr, r->vs_idx, r->vertex_count, r->cmask, r->blend,
                         (r->fp_ctrl & FP_CTRL_SRGB_OUT) ? 1 : 0, r->blend_key, r->alpha_ctl,
                         r->tex[0].raw, r->tex[1].raw, r->tex[2].raw, r->tex[3].raw, r->surf_a,
-                        r->sc_x, r->sc_y, r->sc_w, r->sc_h, r->zeta_off, (unsigned long long)r->zs_key, r->cull, r->vp_dx, r->vp_dy);
+                        r->sc_x, r->sc_y, r->sc_w, r->sc_h, r->zeta_off, (unsigned long long)r->zs_key, r->cull, r->vp_dx, r->vp_dy, r->vp_sx, r->vp_sy);
                 if (r->dbt) {
                     float lo, hi;
                     memcpy(&lo, &r->dbt_min, sizeof lo); memcpy(&hi, &r->dbt_max, sizeof hi);
@@ -14649,23 +14650,23 @@ static void fp_snapshot(D3D12DrawRecord* dr, const u8* prog)
     fp_snapshot_fill(dr, half, slot);
 }
 
-/* How far the viewport's transform (VIEWPORT_OFFSET, VIEWPORT_SCALE) puts a draw from the viewport's rectangle, in clip
- * space. The rectangle is whole pixels, the transform is not: a title with Direct3D 9's pixel centres adds half a pixel to
- * the offset. God of War II does; without it each pass of its blur moved the picture by half a texel, and after 17 of them the
- * glow was a second picture beside the first, its last rows and columns smeared to the edge. Only a move of a pixel or
- * less at the rectangle's own size: other transforms stay as they were. VP_SUBPIXEL=0 leaves it out. */
-static void vp_subpixel(const rsx_state* st, float* cx, float* cy)
+/* Where the viewport's transform (VIEWPORT_OFFSET, VIEWPORT_SCALE) puts a draw in the viewport's rectangle: a scale and an
+ * offset in clip space, 1 and 0 when it fills it. The rectangle only clips; the transform is what places, and need not
+ * agree with it. God of War II adds half a pixel to every offset, as a title with Direct3D 9's pixel centres does: without
+ * it each pass of its blur moved the picture by half a texel, and after 17 of them the glow was a second picture beside the
+ * first. Both of the Collection's games put their last pass into the middle 95% of the display with it. An upside-down
+ * transform keeps the rectangle's: the shaders' epilogue has the usual one built in. VP_SUBPIXEL=0 leaves it all out. */
+static void vp_transform(const rsx_state* st, float* sx, float* sy, float* cx, float* cy)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("VP_SUBPIXEL"); on = !(e && e[0] == '0'); }
     const float w = (float)st->viewport_w, h = (float)st->viewport_h;
-    if (!on || w <= 0.0f || h <= 0.0f) return;
-    if (fabsf(st->viewport_scale[0] * 2.0f - w) > 0.01f || fabsf(st->viewport_scale[1] * -2.0f - h) > 0.01f) return;
-    const float dx = st->viewport_offset[0] - ((float)st->viewport_x + w * 0.5f);
-    const float dy = st->viewport_offset[1] - ((float)st->viewport_y + h * 0.5f);
-    if (fabsf(dx) > 1.0f || fabsf(dy) > 1.0f) return;
-    *cx = dx * 2.0f / w;
-    *cy = dy * -2.0f / h;
+    const float kx = st->viewport_scale[0], ky = st->viewport_scale[1];
+    if (!on || w <= 0.0f || h <= 0.0f || !(kx > 0.0f) || !(ky < 0.0f)) return;
+    if (fabsf(kx * 2.0f - w) > 0.01f) *sx = kx * 2.0f / w;
+    if (fabsf(ky * -2.0f - h) > 0.01f) *sy = ky * -2.0f / h;
+    *cx = (st->viewport_offset[0] - ((float)st->viewport_x + w * 0.5f)) * 2.0f / w;
+    *cy = (st->viewport_offset[1] - ((float)st->viewport_y + h * 0.5f)) * -2.0f / h;
 }
 
 static int wide_is_snapshot(u32 ea, u32 w, u32 h);
@@ -14808,8 +14809,8 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     vpx[0] = vpx[1] = 1.0f;
     { const u32 bits = vp_branch_dyn() ? st->transform_branch_bits : 0u; memcpy(&vpx[3], &bits, 4); }   /* vp_branch */
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
-    vp_subpixel(st, &vpx[4], &vpx[5]);
-    if (dr) { dr->vp_dx = vpx[4] * 0.5f * (float)st->viewport_w; dr->vp_dy = vpx[5] * -0.5f * (float)st->viewport_h; }
+    vp_transform(st, &vpx[0], &vpx[1], &vpx[4], &vpx[5]);
+    if (dr) { dr->vp_sx = vpx[0]; dr->vp_sy = vpx[1]; dr->vp_dx = vpx[4] * 0.5f * (float)st->viewport_w; dr->vp_dy = vpx[5] * -0.5f * (float)st->viewport_h; }
     /* A scale of 0 with an offset puts the whole draw at one depth: a sky at the far end (Chains of Olympus: its
      * dome is smaller than the level, and hid everybody beyond it). Both 0: never set. */
     if (vs_[2] != 0.0f || vo_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }

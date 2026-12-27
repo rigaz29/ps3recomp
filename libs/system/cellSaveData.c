@@ -697,6 +697,15 @@ static u32 savedata_file_type(const char* save_path, const char* name)
          ? CELL_SAVEDATA_FILETYPE_SECUREFILE : t;
 }
 
+#ifdef _WIN32
+/* A file's time as the guest's time_t. */
+static s64 filetime_to_unix(FILETIME t)
+{
+    const s64 v = (s64)(((u64)t.dwHighDateTime << 32) | t.dwLowDateTime);
+    return v ? v / 10000000 - 11644473600ll : 0;
+}
+#endif
+
 /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
 static u32 enumerate_save_files(const char* save_path,
                                  CellSaveDataFileStat* fileList, u32 max)
@@ -724,6 +733,10 @@ static u32 enumerate_save_files(const char* save_path,
                 sz.HighPart = fd.nFileSizeHigh;
                 sz.LowPart  = fd.nFileSizeLow;
                 fileList[count].st_size = (u64)sz.QuadPart;
+                /* God of War's load screen prints the time of a slot's file. */
+                fileList[count].st_atime = filetime_to_unix(fd.ftLastAccessTime);
+                fileList[count].st_mtime = filetime_to_unix(fd.ftLastWriteTime);
+                fileList[count].st_ctime = filetime_to_unix(fd.ftCreationTime);
             }
             count++;
         } while (FindNextFileA(hFind, &fd));

@@ -81,15 +81,9 @@ static volatile u32 s_flip_req_seq, s_flip_tick_seq;
 /* The status's read-modify-write transitions (request, tick, completion) run
  * on different threads; without a lock a completion could read "no newer
  * request" just before a request stored WAITING and then overwrite it. */
-#ifdef _WIN32
-static volatile LONG s_flip_lock;
-#define FLIP_LOCK()   do { while (InterlockedCompareExchange(&s_flip_lock, 1, 0)) YieldProcessor(); } while (0)
-#define FLIP_UNLOCK() InterlockedExchange(&s_flip_lock, 0)
-#else
-static volatile int s_flip_lock;
-#define FLIP_LOCK()   do { while (__atomic_exchange_n(&s_flip_lock, 1, __ATOMIC_ACQUIRE)) {} } while (0)
-#define FLIP_UNLOCK() __atomic_store_n(&s_flip_lock, 0, __ATOMIC_RELEASE)
-#endif
+static SRWLOCK s_flip_lock = SRWLOCK_INIT;   /* not a spin: see s_zp_lock */
+#define FLIP_LOCK()   AcquireSRWLockExclusive(&s_flip_lock)
+#define FLIP_UNLOCK() ReleaseSRWLockExclusive(&s_flip_lock)
 
 /* Count of guest flip requests (SetFlipCommand / SetPrepareFlip). The present
  * loop uses this as the frame boundary: presenting only when a flip arrived
@@ -436,15 +430,13 @@ static u32 s_zw_order;
  * D3D12 backend's render thread (RSX_RENDER_THREAD) may be handing a count
  * back: a count checked against the old report and written after the new
  * one would stand as the new report's. One at a time. */
-#ifdef _WIN32
-static volatile LONG s_zp_lock;
-#define ZP_LOCK()   do { while (InterlockedCompareExchange(&s_zp_lock, 1, 0)) YieldProcessor(); } while (0)
-#define ZP_UNLOCK() InterlockedExchange(&s_zp_lock, 0)
-#else
-static volatile int s_zp_lock;
-#define ZP_LOCK()   do { while (__atomic_exchange_n(&s_zp_lock, 1, __ATOMIC_ACQUIRE)) {} } while (0)
-#define ZP_UNLOCK() __atomic_store_n(&s_zp_lock, 0, __ATOMIC_RELEASE)
-#endif
+/* The waiters sleep. This was a spin, and a holder preempted with it got no processor
+ * back while the walker and the render thread, at the highest priority, spun on the
+ * few there were. A 4-core CPU with one core given to the audio (SPURS_LANE_CORE)
+ * has God of War: Ascension stand still for 5 s with its SPU workers in this wait. */
+static SRWLOCK s_zp_lock = SRWLOCK_INIT;
+#define ZP_LOCK()   AcquireSRWLockExclusive(&s_zp_lock)
+#define ZP_UNLOCK() ReleaseSRWLockExclusive(&s_zp_lock)
 /* GCM_ZPASS_TRACE=<from_ms>:<count>: from <from_ms> after the start, the next
  * <count> events of the ZPASS reports, with the time and the walker's flip
  * count: W the walker writes a report at GET_REPORT (the value it writes),

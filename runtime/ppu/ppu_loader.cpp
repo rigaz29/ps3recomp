@@ -1167,7 +1167,20 @@ extern "C" void ppu_resv_break_line(uint32_t ea)
     }
 }
 static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)]; }
-static inline void resv_lock(volatile LONG* L)   { while (_InterlockedExchange(L, 1)) { while (*L) YieldProcessor(); } }
+/* Held for some tens of instructions, so a wait this long means the holder was
+ * preempted: a waiter of a higher priority must sleep then, or it keeps the
+ * holder off its processor. */
+static void resv_lock_wait(volatile LONG* L)
+{
+    unsigned spins = 0;
+    do {
+        while (*L) {
+            if (++spins < 4096) YieldProcessor();
+            else { spins = 0; Sleep(1); }
+        }
+    } while (_InterlockedExchange(L, 1));
+}
+static inline void resv_lock(volatile LONG* L)   { if (_InterlockedExchange(L, 1)) resv_lock_wait(L); }
 static inline void resv_unlock(volatile LONG* L) { _InterlockedExchange(L, 0); }
 static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
 {

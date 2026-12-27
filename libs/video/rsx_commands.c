@@ -117,6 +117,11 @@ void rsx_state_init(rsx_state* state)
     /* Default depth */
     state->depth_func = 1; /* LESS */
     state->depth_mask = 1;
+    state->depth_bounds_max = 0x3F800000u; /* 1.0 */
+    /* As the system leaves it: what falls outside the depth range is clipped. A title may never
+     * write the register (God of War Collection); from 0, a clamp, whatever the camera passed
+     * through covered the screen. */
+    state->zmin_max_control = 1;
 
     /* Default cull */
     state->cull_face = 0x0405;  /* BACK */

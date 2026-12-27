@@ -5201,6 +5201,8 @@ static void ovl_decide(void)
 
 /* PERF=1: the frame clock thread's waits for the GPU, by the line that asks. */
 static double s_perf_gpuwait;
+static volatile LONG64 s_ld_wait_us;    /* the same since the last "[load]" line */
+static volatile LONG64 s_ld_pres_us;    /* and the time in Present, where the driver holds a frame back too */
 static struct { int line; u32 n; double s; } s_perf_gw[16];
 static void wait_for_gpu_at(int line)
 {
@@ -5209,6 +5211,7 @@ static void wait_for_gpu_at(int line)
     const double w = perf_now() - w0;
     s_hl_waits_n++; s_hl_waits_s += w;
     s_perf_gpuwait += w;
+    InterlockedAdd64(&s_ld_wait_us, (LONG64)(w * 1e6));
     for (int i = 0; i < 16; i++)
         if (s_perf_gw[i].line == line || !s_perf_gw[i].line) {
             s_perf_gw[i].line = line; s_perf_gw[i].n++; s_perf_gw[i].s += w;
@@ -6010,6 +6013,60 @@ static int s_gts_v = -1;   /* gts_on: the GPU's times are taken; -1 to be looked
 static int ovs_on(void) { return d3d12_show_fps() >= 2; }        /* a panel: either */
 static int ovs_stats_on(void) { return d3d12_show_fps() == 3; }  /* the stats panel */
 
+/* RSX_LOAD_LOG=<seconds>: a "[load]" line every so often with what the panel shows, panel or not, so that a log says
+ * what held the frame rate back. The wait and Present are the numbers for that: the time a frame stood still until the
+ * GPU was done. With graphics.gpu_overlap on nearly all of it is in Present, where the driver holds back a frame the GPU
+ * is behind with (~9 ms with the GPU the limit, under 1 with the CPU; vsync at the display's rate adds to it). The
+ * shares alone mislead: a GPU that is the limit shows 70-90%, and the PPU's main thread over 90% always. Off without it. The presenting thread counts the frames and their GPU times,
+ * ovs_sampler takes the threads' and writes the line. */
+static volatile LONG s_ld_n, s_ld_max_us, s_ld_gpu_n;
+static volatile LONG64 s_ld_gpu_us;
+static int load_secs(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("RSX_LOAD_LOG"); v = e && atoi(e) > 0 ? atoi(e) : 0; }
+    return v;
+}
+static void load_present(void)
+{
+    static double t_last;
+    const double now = perf_now();
+    if (t_last > 0.0) {
+        const double us = (now - t_last) * 1e6;
+        const LONG u = us > 1e9 ? 1000000000 : (LONG)us;
+        for (LONG m = s_ld_max_us; u > m; ) {
+            const LONG was = InterlockedCompareExchange(&s_ld_max_us, u, m);
+            if (was == m) break;
+            m = was;
+        }
+    }
+    t_last = now;
+    InterlockedIncrement(&s_ld_n);
+}
+/* The sampler's part, every tick: th[] the CPU time of each ovs_group since the last, 100 ns units. */
+static void load_tick(const ULONGLONG th[5], ULONGLONG idle, ULONGLONG all, double win)
+{
+    static double sum[5], s_idle, s_all, s_win, s_t;   /* s_t: since the backend started, near the .pad's clock */
+    for (int i = 1; i < 5; i++) sum[i] += (double)th[i];
+    s_idle += (double)idle; s_all += (double)all; s_win += win; s_t += win;
+    if (s_win < load_secs() * 1e7) return;
+    const LONG n = InterlockedExchange(&s_ld_n, 0), longest = InterlockedExchange(&s_ld_max_us, 0),
+               gn = InterlockedExchange(&s_ld_gpu_n, 0);
+    const LONG64 gus = InterlockedExchange64(&s_ld_gpu_us, 0), wus = InterlockedExchange64(&s_ld_wait_us, 0),
+                 pus = InterlockedExchange64(&s_ld_pres_us, 0);
+    if (n) {
+        const double ms = s_win / 1e4, gpu = gn ? (double)gus / 1000.0 / gn : 0.0, share = gpu * n * 100.0 / ms;
+        fprintf(stderr, "[load] t=%.0f s: %.1f fps, the longest frame %.0f ms; GPU %.1f ms a frame, %.0f%%, waited for %.1f ms, Present %.1f ms; CPU %.0f%%; "
+                        "PPU main %.0f%%, SPU %.0f%%, RSX %.0f%%, render %.0f%%; VRAM %ld MB\n",
+                s_t / 1e7, n * 1000.0 / ms, longest / 1000.0, gpu, share > 100.0 ? 100.0 : share,
+                (double)wus / 1000.0 / n, (double)pus / 1000.0 / n,
+                s_all > 0.0 ? (s_all - s_idle) * 100.0 / s_all : 0.0, sum[1] * 100.0 / s_win,
+                sum[2] * 100.0 / (s_win * 6.0), sum[3] * 100.0 / s_win, sum[4] * 100.0 / s_win, (long)s_ovs_vram_mb);
+    }
+    memset(sum, 0, sizeof sum);
+    s_idle = s_all = s_win = 0.0;
+}
+
 static ULONGLONG ovs_ft64(FILETIME f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 
 /* Which part a thread's name says it does: 1 PPU, 2 SPU, 3 RSX, 0 the rest. */
@@ -6036,6 +6093,7 @@ static int ovs_group(HANDLE h)
  * threads, and taken every half second it cost ~16% of a core. Their handles stay open
  * and each half second reads their times; the machine's total is GetSystemTimes. */
 #define OVS_FIND 10
+#define OVS_FIND_LOG 60   /* with no panel up, after the first minute: a snapshot takes ~60 ms */
 static DWORD WINAPI ovs_sampler(LPVOID arg)
 {
     (void)arg;
@@ -6068,7 +6126,7 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
             }
         }
         /* new ones, now and then: kept if their name says PPU main, SPU or RSX */
-        if (tick % OVS_FIND == 0) {
+        if (tick % (ovs_on() || tick < 120 ? OVS_FIND : OVS_FIND_LOG) == 0) {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if (snap != INVALID_HANDLE_VALUE) {
                 THREADENTRY32 te;
@@ -6094,14 +6152,17 @@ static DWORD WINAPI ovs_sampler(LPVOID arg)
         }
         FILETIME si1, sk1, su1;
         double machine = 0.0;
+        ULONGLONG m_idle = 0, m_all = 0;
         if (GetSystemTimes(&si1, &sk1, &su1)) {
             const ULONGLONG idle = ovs_ft64(si1) - ovs_ft64(si0);
             const ULONGLONG all = ovs_ft64(sk1) - ovs_ft64(sk0) + ovs_ft64(su1) - ovs_ft64(su0);   /* kernel time holds the idle */
             if (all > idle) machine = (double)(all - idle) * 100.0 / (double)all;
+            m_idle = idle < all ? idle : all; m_all = all;
             si0 = si1; sk0 = sk1; su0 = su1;
         }
         const ULONGLONG wall = GetTickCount64();
         const double win = (double)(wall - wall0) * 1e4;   /* 100 ns units */
+        if (load_secs() && win > 0) load_tick(d, m_idle, m_all, win);
         if (win > 0) {
             const double pct[4] = { machine, (double)d[1] * 100.0 / win, (double)d[2] * 100.0 / (win * 6.0),
                                     (double)(d[3] > d[4] ? d[3] : d[4]) * 100.0 / win };   /* the busier RSX thread */
@@ -7492,7 +7553,7 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     }
 }
 
-static void ovs_start(void);
+static void ovs_start(int panel);
 
 /* The overlay's texture, uploads and pipeline; part of pp_init. Without them
  * the game runs as before, with no overlay. */
@@ -7563,22 +7624,24 @@ static void ov_init(D3D12_GRAPHICS_PIPELINE_STATE_DESC pd)
         ps3_sysdlg_drawn();   /* the system's questions have somewhere to show */
         ps3_sysdlg_set_quit(d3d12_quit_asked);   /* and Select and Start held can close the game */
     }
-    if (s_d3d.ov_pso && ovs_on()) ovs_start();
+    if (s_d3d.ov_pso && ovs_on()) ovs_start(1);
+    else if (load_secs()) ovs_start(0);
 }
 
-/* The threads of the panels: at the start, or as a panel is first asked for. */
-static void ovs_start(void)
+/* The threads of the panels: at the start, or as a panel is first asked for. Without a panel only the sampler. */
+static void ovs_start(int panel)
 {
-    static int started;
-    if (!started) {
-        started = 1;
-        InitializeCriticalSection(&s_ovs_lock);
+    static int started[2];
+    if (panel && !started[0]) InitializeCriticalSection(&s_ovs_lock);
+    {
         typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
         const set_desc_fn set_desc = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"),
                                                                         "SetThreadDescription");
         const struct { LPTHREAD_START_ROUTINE fn; const wchar_t* name; } th[2] = {
             { ovs_painter, L"overlay panel" }, { ovs_sampler, L"overlay stats" } };
-        for (int i = 0; i < 2; i++) {   /* the loads, for either panel */
+        for (int i = panel ? 0 : 1; i < 2; i++) {   /* the loads, for either panel */
+            if (started[i]) continue;
+            started[i] = 1;
             HANDLE h = CreateThread(NULL, 0, th[i].fn, NULL, 0, NULL);
             if (!h) continue;
             if (set_desc) set_desc(h, th[i].name);
@@ -8409,7 +8472,7 @@ static void live_apply(void)
     if (!InterlockedExchange(&s_live_dirty, 0)) return;
     const int fps = show_fps_read();
     if (fps != s_show_fps && (fps < 2 || s_d3d.ov_pso)) {
-        if (fps >= 2) ovs_start();
+        if (fps >= 2) ovs_start(1);
         if (s_show_fps == 1 && s_d3d.hwnd) SetWindowTextA(s_d3d.hwnd, g_rsx_title_base);
         s_show_fps = fps;
         if (fps >= 2 && !s_gts_v) s_gts_v = gts_make();
@@ -8579,6 +8642,7 @@ static void move_to_next_frame(void)
     s_d3d.frame_index = s_d3d.swap_chain->lpVtbl->GetCurrentBackBufferIndex(s_d3d.swap_chain);
 
     if (s_d3d.fence->lpVtbl->GetCompletedValue(s_d3d.fence) < s_d3d.fence_values[s_d3d.frame_index]) {
+        const double w0 = perf_now();
         s_d3d.fence->lpVtbl->SetEventOnCompletion(
             s_d3d.fence, s_d3d.fence_values[s_d3d.frame_index], s_d3d.fence_event);
         if (!fence_event_wait(s_d3d.fence_values[s_d3d.frame_index])) {
@@ -8590,6 +8654,7 @@ static void move_to_next_frame(void)
                    (unsigned long long)got,
                    (long)rr);
         }
+        InterlockedAdd64(&s_ld_wait_us, (LONG64)((perf_now() - w0) * 1e6));
     }
 
     s_d3d.fence_values[s_d3d.frame_index] = current_fence + 1;
@@ -8599,6 +8664,7 @@ static void move_to_next_frame(void)
         const double w = perf_now() - w0;
         s_hl_gpuwait_s += w;
         s_perf_gpuwait += w;
+        InterlockedAdd64(&s_ld_wait_us, (LONG64)(w * 1e6));
         zq_poll();
         mwb_poll();
     }
@@ -17447,7 +17513,7 @@ static int gts_on(void)
 static int gts_make(void)
 {
     int v = 0;
-    if (!(rsx_census_secs() || ovs_on()) || !s_d3d.device || !s_d3d.cmd_queue) return v;
+    if (!(rsx_census_secs() || ovs_on() || load_secs()) || !s_d3d.device || !s_d3d.cmd_queue) return v;
     D3D12_QUERY_HEAP_DESC qd;
     memset(&qd, 0, sizeof qd);
     qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -17562,6 +17628,10 @@ static void gts_read(void)
     s_hl_gpu_ms[2] = (double)(t[3] - t[2]) * k;
     s_hl_gpu_ms[3] = (double)(t[3] - t[0]) * k;
     if (ovs_on()) s_ovs_gpu_ms += s_hl_gpu_ms[3];
+    if (load_secs()) {
+        InterlockedAdd64(&s_ld_gpu_us, (LONG64)(s_hl_gpu_ms[3] * 1000.0));
+        InterlockedIncrement(&s_ld_gpu_n);
+    }
     if (rsx_census_secs()) {
         s_cen_gpu_n++;
         for (int i = 0; i < 4; i++) s_cen_gpu_ms[i] += s_hl_gpu_ms[i];
@@ -20255,11 +20325,13 @@ skip_dump_consider: ;
         rsx_sl_marker(RSX_SL_SUBMIT_END);
         rsx_sl_marker(RSX_SL_PRESENT_START);
         rsx_al2_present(s_d3d.swap_chain, s_fg_mode == 2 && !s_fg_dlssg);
+        const double pres0 = perf_now();
         if (!d3d12_vsync_off())
             phr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 1, 0);
         else
             phr = s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                                     s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        InterlockedAdd64(&s_ld_pres_us, (LONG64)((perf_now() - pres0) * 1e6));
         rsx_sl_marker(RSX_SL_PRESENT_END);
         /* The frame the device was lost at: every later D3D call fails, so
          * the screen just stops changing while the title runs on. */
@@ -20281,6 +20353,7 @@ skip_dump_consider: ;
 
     s_d3d.frame_count++;
     if (s_present_this_frame && ovs_on()) ovs_present();
+    if (s_present_this_frame && load_secs()) load_present();
 
     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
      * draw count of the last frame, and the backbuffer size. */

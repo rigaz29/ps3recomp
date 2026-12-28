@@ -89,6 +89,8 @@ u32 rsx_d3d12_backend_view_height(void);
 /* fn(vk) for each key pressed in the window, before the backend's own keys (F11, F12, Esc...): not 0, it is taken. On
  * the window's thread. */
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk));
+/* In the hook: the key was down already and repeats. */
+int rsx_d3d12_backend_key_again(void);
 
 /* These settings are read again and take effect with the next frames: display.show_fps, shader_hint and vsync;
  * graphics.deband, cas, vibrance, contrast, sharpening, scaling (between bilinear, sharp and fsr1), antialiasing and
@@ -139,6 +141,9 @@ void rsx_d3d12_backend_fsr3_refuse(const char* why);
 
 /* Force a present (useful for debugging). */
 void rsx_d3d12_backend_present(void);
+/* The same, for a title that is held still: with nothing drawn since, the picture before is presented again, with the
+ * overlays and the picture settings of now. */
+void rsx_d3d12_backend_present_again(void);
 
 /* A precompile's start: a device for the compiler's choice, and the shader cache
  * opened. -1 with why if it cannot be: before a port reads the title's files.

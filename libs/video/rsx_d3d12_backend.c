@@ -3832,6 +3832,8 @@ void rsx_d3d12_backend_set_borderless(int on)
 
 static int (*s_key_hook)(int vk);
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk)) { s_key_hook = fn; }
+static int s_key_again;
+int rsx_d3d12_backend_key_again(void) { return s_key_again; }
 
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -3882,6 +3884,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;   /* Alt+F4 and the rest: the default */
     case WM_KEYDOWN:
         if (ps3_sysdlg_key((int)wp)) return 0;   /* a system question up takes Enter, Esc and the arrows */
+        s_key_again = (lp >> 30) & 1;
         if (s_key_hook && s_key_hook((int)wp)) return 0;
         if (wp == VK_F11) {
             if (!(lp & (1 << 30))) {
@@ -17716,6 +17719,21 @@ static u32 s_last_drawn_off  = 0;
 void rsx_d3d12_composite_from_offscreen(u32 raw_off) { s_composite_src = raw_off; }
 
 static int s_flip_shown;   /* a flip op already put this batch's frame on the backbuffer */
+static int s_again_want;   /* rsx_d3d12_backend_present_again: a present with no draws shows the picture before */
+static int s_again;        /* the frame being rendered is one */
+static int s_shown_fi = -1;   /* the display target presented last */
+
+/* The picture presented last into frame fi's display target, which is a render target in the frame's list. */
+static void again_copy(u32 fi)
+{
+    if (s_shown_fi < 0 || (u32)s_shown_fi == fi) return;
+    ID3D12Resource *from = s_d3d.render_targets[s_shown_fi], *to = s_d3d.render_targets[fi];
+    pp_barrier(from, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    pp_barrier(to, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+    s_d3d.cmd_list->lpVtbl->CopyResource(s_d3d.cmd_list, to, from);
+    pp_barrier(to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    pp_barrier(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+}
 static void composite_copy(u32 fi, int i, u32 want);
 
 static void composite_present(u32 fi)
@@ -19155,6 +19173,8 @@ static void rf_prepass(u32 from, u32 to)
     s_rf.pre_done = to;
 }
 
+static int s_again, s_shown_fi;   /* a frame that shows the picture before again (again_copy) */
+
 /* The display target: to RENDER_TARGET, bound, cleared. */
 static void rf_target(void)
 {
@@ -19181,8 +19201,9 @@ static void rf_target(void)
     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, 1, &rtv_handle, FALSE, &dsv_handle);
 
     /* Clear color and depth */
-    s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
-        s_d3d.cmd_list, rtv_handle, s_d3d.clear_color, 0, NULL);
+    if (!s_again || s_shown_fi != (int)fi)   /* it is in there, after the window changed its size */
+        s_d3d.cmd_list->lpVtbl->ClearRenderTargetView(
+            s_d3d.cmd_list, rtv_handle, s_d3d.clear_color, 0, NULL);
     s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(
         s_d3d.cmd_list, dsv_handle,
         D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
@@ -20411,6 +20432,7 @@ static void render_frame(void)
     if (s_d3d.dump_skip_left > 0 && s_d3d.dump_frames_left > 0) s_d3d.dump_skip_left--;
 skip_dump_consider: ;
     guest_fb_present(fi);
+    if (s_again) { s_again = 0; again_copy(fi); }
     composite_present(fi);
     /* No HUD's clear took the occlusion this frame (a scene with no HUD): it goes on the frame as it stands, in
      * RENDER_TARGET here, before a shot or a dump takes it and the frame is scaled. */
@@ -20497,7 +20519,7 @@ skip_dump_consider: ;
         fprintf(stderr, "[flip-op] %.2f s: present with %u flip ops (%u dropped, %u not copied), %u records%c",
                 flip_op_secs(), s_fo_batch, s_fo_dropped, s_fo_failed, s_d3d.draw_count, 10);
     if (s_present_this_frame) s_fo_batch = s_fo_dropped = s_fo_failed = 0;
-    if (s_present_this_frame) present_to_backbuffer(fi);
+    if (s_present_this_frame) { present_to_backbuffer(fi); s_shown_fi = (int)fi; }
     if (shot && !d3d12_shot_game()) shot_copy_bb(fi);
     if (s_present_this_frame) fg_frame();
 
@@ -24969,7 +24991,7 @@ void rsx_d3d12_backend_present(void)
      * display clears, so records accumulated to MAX_DRAWS and were truncated. */
     {
         extern unsigned cellGcm_flip_request_count(void);
-        if (rsx_present_flip_already_rendered(
+        if (!s_again_want && rsx_present_flip_already_rendered(
                 s_clear_presents, s_last_clear_presented_flip,
                 cellGcm_flip_request_count()))
             return;
@@ -25017,6 +25039,7 @@ void rsx_d3d12_backend_present(void)
     }
     if (s_composite_src) has_display = 1;
     if (has_display && s_d3d.draw_count > 0) s_seen_content = 1;
+    if (s_again_want && !has_display && s_d3d.draw_count == 0) s_again = has_display = 1;
 
     /* VP_SUBMIT=<N>: has_display gates render_frame() entirely, so a batch whose
      * records all target an OFFSCREEN rt (rt_off != 0) presents without ever
@@ -25076,6 +25099,13 @@ void rsx_d3d12_backend_present(void)
     }
 }
 
+void rsx_d3d12_backend_present_again(void)
+{
+    s_again_want = 1;
+    rsx_d3d12_backend_present();
+    s_again_want = 0;
+}
+
 #else /* !_WIN32 */
 
 #include <ps3emu/ps3types.h>   /* u32 (header includes above are inside the _WIN32 guard) */
@@ -25091,6 +25121,7 @@ int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
 void rsx_d3d12_backend_shutdown(void) {}
 int rsx_d3d12_backend_pump_messages(void) { return 0; }
 void rsx_d3d12_backend_present(void) {}
+void rsx_d3d12_backend_present_again(void) {}
 int rsx_d3d12_backend_generating(void) { return 0; }
 int rsx_d3d12_backend_gpu_stuck(void) { return 0; }
 double rsx_d3d12_backend_refresh_hz(void) { return 0.0; }

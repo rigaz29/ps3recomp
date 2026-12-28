@@ -23693,6 +23693,8 @@ static int shape_draw(u32 primitive, u32 first, u32 count, int indexed)
     s_d3d.cur_texs[0].depth = 1;
     s_d3d.cur_texs[0].set = 1;
     s_d3d.cur_texs[0].addr = (s_d3d.cur_texs[0].addr & ~0xF0F0Fu) | 0x30303u;   /* its edge's colour outside */
+    s_d3d.cur_texs[0].filter = (s_d3d.cur_texs[0].filter & ~0x07070000u) | 0x02060000u;   /* linear, between its levels too: */
+    s_d3d.cur_texs[0].ctrl0 = 0x80060000u;  /* a picture is mostly larger than its place; levels 0 to 12 */
     s_d3d.tex_bound = 1;
     s_d3d.current_rsx_state = &alt;
     s_shape_quad = &q;

@@ -34,6 +34,10 @@ int rsx_own_dxc(void);
 /* Wine's version where this runs on Wine (its ntdll's wine_get_version), else NULL. */
 const char* rsx_wine_version(void);
 
+/* The font of what is drawn over the picture: Segoe UI, on Wine Arial (its "Segoe UI" is Times under that name). */
+const char* rsx_ui_font(void);
+const wchar_t* rsx_ui_font_w(void);
+
 #ifdef __cplusplus
 }
 #endif

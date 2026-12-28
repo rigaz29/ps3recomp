@@ -6242,7 +6242,7 @@ static void ov_render(unsigned char* dst, const char* const item[2], u32 font_px
         if (font) DeleteObject(font);
         font = CreateFontA(-(int)font_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                           DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+                           DEFAULT_PITCH | FF_SWISS, rsx_ui_font());
         SelectObject(dc, font);
         font_size = font_px;
     }
@@ -6428,7 +6428,7 @@ static void ov_render_panel(u32 font_px)
         SelectObject(dc, GetStockObject(SYSTEM_FONT));
         if (font) DeleteObject(font);
         font = CreateFontA(-F * 2, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, rsx_ui_font());
         SelectObject(dc, font);
         nlines = s_ovs_line ? OVS_LINES : OVS_LINES - 1;
         pad = F * 3 / 2;
@@ -6901,7 +6901,7 @@ static void ovi_render(unsigned char* dst, u32 font_px, const char* text, float 
             if (font) DeleteObject(font);
             font = CreateFontA(-(int)font_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                               DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+                               DEFAULT_PITCH | FF_SWISS, rsx_ui_font());
             SelectObject(dc, font);
             font_size = font_px;
         }
@@ -7006,10 +7006,10 @@ static void ovt_render(const OvTrophy* t, u32 font_px, u32* pw, u32* ph)
         if (f_small) DeleteObject(f_small);
         f_big = CreateFontW(-(int)font_px, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-                          L"Segoe UI");
+                          rsx_ui_font_w());
         f_small = CreateFontW(-(int)(font_px * 3 / 4), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-                            L"Segoe UI");
+                            rsx_ui_font_w());
         font_size = font_px;
     }
     const int pad = (int)(font_px * 11 / 20), icon = (int)(font_px * 12 / 5), gap = pad;
@@ -7213,7 +7213,7 @@ static void ovd_render(const PS3SysDialog* d, u32 font_px, u32* pw, u32* ph)
         for (int i = 0; i < 4; i++) {
             if (*f[i]) DeleteObject(*f[i]);
             *f[i] = CreateFontW(-size[i], 0, 0, 0, weight[i], FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+                                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, rsx_ui_font_w());
         }
         font_u = u;
     }

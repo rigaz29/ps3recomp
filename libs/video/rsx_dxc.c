@@ -209,6 +209,9 @@ const char* rsx_wine_version(void)
     return v;
 }
 
+const char* rsx_ui_font(void) { return rsx_wine_version() ? "Arial" : "Segoe UI"; }
+const wchar_t* rsx_ui_font_w(void) { return rsx_wine_version() ? L"Arial" : L"Segoe UI"; }
+
 typedef struct { char* p; size_t n, cap; int bad; } DxcText;
 
 static void dxc_text_add(DxcText* t, const char* s, size_t n)

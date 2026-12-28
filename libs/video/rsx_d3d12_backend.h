@@ -119,6 +119,16 @@ float rsx_d3d12_backend_wide_ratio(void);
  * in the middle. Before init, or not at all. */
 void rsx_d3d12_backend_flat_register(int reg, int local_reg);
 
+/* display.ultrawide, a title whose 2D goes through its camera's constants (rsx_d3d12_backend_camera_register), a perspective of
+ * an aspect of its own, and which the port keeps in the 16:9 in the middle: that aspect, and the constant each piece's own
+ * matrix starts at. A plain four corners from edge to edge of the 16:9, a fade or what darkens the scene behind a menu, is
+ * then drawn from edge to edge of the screen, and so is a quarter of a frame around the picture. Before init, or not at all. */
+void rsx_d3d12_backend_flat_aspect(float aspect, int local_reg);
+
+/* display.ultrawide: 1 while the title shows a scene that was made for 16:9 and ends beside it, a title screen say: it gets
+ * black bars like a frame without a scene. Any thread, any time. */
+void rsx_d3d12_backend_wide_bars(int on);
+
 /* Where the game's window opens: on the monitor with this point on it (a launcher's window, say), given before the window is
  * made; centred in its work area, or covering it borderless. Without one, Windows places the window. */
 void rsx_d3d12_backend_open_on(int x, int y);

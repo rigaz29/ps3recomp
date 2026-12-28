@@ -513,14 +513,21 @@ static float s_wide = 1.0f;
 static int s_wide_3d;                   /* recording: this frame has drawn a scene through the title's camera */
 static int s_wide_3d_n;                 /* recording: its draws through the camera so far */
 static int s_wide_scene;                /* replay: the same, the draws through the camera */
+static int s_wide_drawn;                /* replay: draws of any kind since the last present */
 static int s_wide_flip = -1;            /* replay: the last flip's frame drew a scene (1), not (0); -1 no flip yet */
 /* A title whose 2D has a matrix of its own instead (rsx_d3d12_backend_flat_register): the vertex constant it starts at. What
  * is drawn through it over a scene is brought into the 16:9 in the middle, and a frame without a scene, whose 2D cannot be
  * known for that before it ends, is drawn over the whole width and brought there whole (post_final). */
 static int s_flat_reg = -1;
 static int s_flat_local = -1;                       /* and each piece's own matrix, before it */
+/* A title whose 2D is a perspective of its own through the camera's constants (rsx_d3d12_backend_flat_aspect). */
+static float s_flat_aspect;
+static int s_flat_aspect_local = -1;
+static int flat_cover(const rsx_state* st, const float* c);
+static volatile LONG s_wide_bars;                   /* rsx_d3d12_backend_wide_bars */
 static u32 s_rec_first, s_rec_count, s_rec_indexed; /* recording: the draw's vertices */
 static int flat_span(const rsx_state* st, const float* c);
+static u32 read_guest_index(const rsx_state* state, u32 i);
 /* How many draws through the camera into a target the size of the display, other than the display, make a scene. Play
  * draws its world there, a thousand draws and more; the pause menu draws only its backdrop there, a mesh made to fill a
  * 16:9 view, with a few, over the last frame of play left in that target, and its item's model on the display itself:
@@ -1284,6 +1291,14 @@ void rsx_d3d12_backend_flat_register(int reg, int local_reg)
 {
     s_flat_reg = reg;
     s_flat_local = local_reg;
+}
+
+void rsx_d3d12_backend_wide_bars(int on) { InterlockedExchange(&s_wide_bars, on != 0); }
+
+void rsx_d3d12_backend_flat_aspect(float aspect, int local_reg)
+{
+    s_flat_aspect = aspect;
+    s_flat_aspect_local = local_reg;
 }
 
 static void fg_start(void)
@@ -8505,8 +8520,9 @@ static void present_to_backbuffer(u32 fi)
     /* No scene: a menu, or the pause menu's backdrop. Its frame's own count, from its flip (a menu can take more than one
      * batch to a present, and the batches' counts would add up), else this present's batches'. */
     static int wide_last;   /* a present with nothing new to show: the frame before again */
-    const int wide_scene = s_wide_flip >= 0 ? s_wide_flip : s_d3d.draw_count ? s_wide_scene >= WIDE_SCENE_MIN : wide_last;
-    wide_last = wide_scene;
+    const int wide_drawn = s_wide_flip >= 0 ? s_wide_flip : s_wide_drawn ? s_wide_scene >= WIDE_SCENE_MIN : wide_last;
+    const int wide_scene = wide_drawn && !s_wide_bars;
+    wide_last = wide_drawn;
     if (s_wide != 1.0f && !wide_scene && s_flat_reg < 0) {
         const LONG side = (LONG)(((float)s_d3d.pw - (float)s_d3d.pw / s_wide) * 0.5f);
         const D3D12_RECT bars[2] = { { 0, 0, side, (LONG)s_d3d.ph },
@@ -8520,6 +8536,7 @@ static void present_to_backbuffer(u32 fi)
         pp_barrier(disp, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     }
     s_wide_scene = 0;
+    s_wide_drawn = 0;
     s_wide_flip = -1;
     pp_barrier(disp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     const int up = up_run(fi, disp, bb, bb_rtv);
@@ -14894,13 +14911,19 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         }
     }
     if (s_wide != 1.0f && dr) {
-        if (dr->zeta_off && !(dr->rt_off & DISP_RT_TAG) && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
+        u32 ax, ay;
+        rsx_aa_grid(dr->rt_fmt, &ax, &ay);   /* a scene drawn with anti-aliasing: its surface is held in samples */
+        if (dr->zeta_off && !(dr->rt_off & DISP_RT_TAG) && dr->rt_w == s_d3d.width * ax && dr->rt_h == s_d3d.height * ay &&
             vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) {   /* WIDE_SCENE_MIN */
             const float* m = c + s_fg.cam_reg * 4;
             if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f) {
                 dr->wide_cam = 1;
                 if (++s_wide_3d_n >= WIDE_SCENE_MIN) s_wide_3d = 1;
             }
+        }
+        if (s_flat_aspect > 0.0f && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam && flat_cover(st, c)) {
+            vpx[0] *= s_wide;
+            vpx[4] *= s_wide;
         }
         if (s_flat_reg >= 0) {
             const float* m = c + s_flat_reg * 4;
@@ -14921,13 +14944,15 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             }
         } else if (s_wide_3d && (dr->rt_off & DISP_RT_TAG)) vpx[7] = 1.0f / s_wide;   /* over a scene: the same */
         /* A picture in main memory at the display's size, drawn on the display through no camera: the title's studio
-         * logos and notices, made for 16:9 and drawn over the whole screen. Its edges come in to the 16:9's. Not a copy
+         * logos and notices, made for 16:9 and drawn over the whole screen. Its edges come in to the 16:9's. With no target of
+         * the display's own (display_rt_on) one of any size: God of War's movies are 640x480 for the whole of it. Not a copy
          * of the display the title made itself (a blit snapshot, "Blit snapshots"): that is the picture as drawn here,
          * at the screen's width -- the frame through MLAA's order, the title screen, a tutorial's frozen frame (issue
          * #48: squeezed into the 16:9 since 0.3.1 kept MLAA's order, its sides the edges stretched). */
-        if (s_flat_reg < 0 && (dr->rt_off & DISP_RT_TAG) &&
+        if (s_flat_reg < 0 && ((dr->rt_off & DISP_RT_TAG) || (!dr->rt_off && !display_rt_on())) &&
             !(vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) &&
-            dr->tex[0].off && dr->tex[0].off < 0xC0000000u && dr->tex[0].w == s_d3d.width && dr->tex[0].h == s_d3d.height &&
+            dr->tex[0].off && dr->tex[0].off < 0xC0000000u &&
+            (!dr->rt_off || (dr->tex[0].w == s_d3d.width && dr->tex[0].h == s_d3d.height)) &&
             !wide_is_snapshot(dr->tex[0].off, dr->tex[0].w, dr->tex[0].h))
             vpx[7] = -1.0f / s_wide;
     }
@@ -19484,6 +19509,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     continue;
                 }
                 if (dr->zq_op) { zq_op_replay(dr); continue; }
+                if (!dr->is_clear) s_wide_drawn++;
                 if (dr->wide_cam) s_wide_scene++;
                 if (dr->is_clear && dr->clear_mask == 1u && (dr->rt_off & DISP_RT_TAG) && fg_marker(dr)) {
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
@@ -23511,6 +23537,32 @@ static int flat_span(const rsx_state* st, const float* c)
     if (hi <= -0.999f || lo >= 0.999f) return -1;
     if (lo < -0.995f && hi > 0.995f) return 2;
     return (lo < -0.995f && fabsf(hi) < 0.02f) || (hi > 0.995f && fabsf(lo) < 0.02f);
+}
+
+/* The draw being recorded is 2D (s_flat_aspect), a quad and no more, and reaches from edge to edge of the 16:9 or past it, or
+ * from an edge to the middle and over half the height: a quarter of a frame that darkens the picture's corners. */
+static int flat_cover(const rsx_state* st, const float* c)
+{
+    const float *p = c + s_fg.cam_reg * 4, *l = c + s_flat_aspect_local * 4;
+    if (!st || !s_rec_count || s_rec_count > 6 || !(p[0] > 0.0f) || p[11] != -1.0f ||
+        fabsf(p[5] / (p[0] * s_wide) - s_flat_aspect) > 0.01f)
+        return 0;
+    float lo = 1e9f, hi = -1e9f, top = -1e9f, low = 1e9f;
+    for (u32 i = 0; i < s_rec_count; i++) {
+        float v[4];
+        rsx_fetch_attrib(st, 0, s_rec_indexed ? read_guest_index(st, s_rec_first + i) : s_rec_first + i, v);
+        const float x = v[0] * l[0] + v[1] * l[4] + v[2] * l[8] + l[12];
+        const float w = -(v[0] * l[2] + v[1] * l[6] + v[2] * l[10] + l[14]);
+        if (!(w > 0.0f)) return 0;
+        const float n = x * p[0] * s_wide / w;   /* 1 the 16:9's edge */
+        const float y = (v[0] * l[1] + v[1] * l[5] + v[2] * l[9] + l[13]) * p[5] / w;
+        if (y < low) low = y;
+        if (y > top) top = y;
+        if (n < lo) lo = n;
+        if (n > hi) hi = n;
+    }
+    if (lo < -0.995f && hi > 0.995f) return 1;
+    return top - low > 0.95f && ((fabsf(lo + 1.0f) < 0.005f && fabsf(hi) < 0.005f) || (fabsf(hi - 1.0f) < 0.005f && fabsf(lo) < 0.005f));
 }
 
 /* DBT_VTX=<n>: the first n draws with the depth bounds test on (God of War:

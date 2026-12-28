@@ -4418,6 +4418,14 @@ static u32 rs_fraction(u32 w, u32 h)
     return 0;
 }
 
+/* The display's size, or its two samples a pixel: an antialiased surface is held at its sample grid (rsx_aa_grid), and
+ * God of War Collection's scene and its depth are twice as wide as the display for it. Its resolve pass reads between
+ * the two samples, which it still does with both sides drawn larger. */
+static int rs_display_size(u32 w, u32 h)
+{
+    return (w == s_d3d.width || w == 2u * s_d3d.width) && h == s_d3d.height;
+}
+
 /* A surface's size in D3D12 pixels and its factors, by its guest size: the display's, at the internal resolution;
  * the post chain's fractions of it, at the same factors (exactly: copies between targets need equal ones) with
  * graphics.effects_resolution = internal, but for float colour targets (hdr): God of War: Ascension's are the
@@ -4429,8 +4437,8 @@ static void rs_dims(u32 off, u32 w, u32 h, int depth, int hdr, u32* pw, u32* ph,
 {
     *pw = w; *ph = h;
     const float fx = (float)s_d3d.pw / (float)s_d3d.width, fy = (float)s_d3d.ph / (float)s_d3d.height;
-    if (w == s_d3d.width && h == s_d3d.height) {   /* the display's: never a shadow map */
-        if (RS_ON) { *pw = s_d3d.pw; *ph = s_d3d.ph; }
+    if (rs_display_size(w, h)) {   /* never a shadow map */
+        if (RS_ON) { *pw = s_d3d.pw * (w / s_d3d.width); *ph = s_d3d.ph; }
     } else if (rs_fraction(w, h)) {
         if (RS_ON && s_post_full && !hdr) {
             *pw = (u32)((float)w * fx + 0.5f); *ph = (u32)((float)h * fy + 0.5f);
@@ -14658,8 +14666,10 @@ static void fp_snapshot(D3D12DrawRecord* dr, const u8* prog)
  * agree with it. God of War II adds half a pixel to every offset, as a title with Direct3D 9's pixel centres does: without
  * it each pass of its blur moved the picture by half a texel, and after 17 of them the glow was a second picture beside the
  * first. Both of the Collection's games put their last pass into the middle 95% of the display with it. An upside-down
- * transform keeps the rectangle's: the shaders' epilogue has the usual one built in. VP_SUBPIXEL=0 leaves it all out. */
-static void vp_transform(const rsx_state* st, float* sx, float* sy, float* cx, float* cy)
+ * transform keeps the rectangle's: the shaders' epilogue has the usual one built in. VP_SUBPIXEL=0 leaves it all out.
+ * up: how much larger than the guest's the target is drawn. A part of a pixel is about where its centre is and stays that
+ * part of the larger target's pixels: times up, half a pixel left the first row and column undrawn. */
+static void vp_transform(const rsx_state* st, float up, float* sx, float* sy, float* cx, float* cy)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("VP_SUBPIXEL"); on = !(e && e[0] == '0'); }
@@ -14668,8 +14678,12 @@ static void vp_transform(const rsx_state* st, float* sx, float* sy, float* cx, f
     if (!on || w <= 0.0f || h <= 0.0f || !(kx > 0.0f) || !(ky < 0.0f)) return;
     if (fabsf(kx * 2.0f - w) > 0.01f) *sx = kx * 2.0f / w;
     if (fabsf(ky * -2.0f - h) > 0.01f) *sy = ky * -2.0f / h;
-    *cx = (st->viewport_offset[0] - ((float)st->viewport_x + w * 0.5f)) * 2.0f / w;
-    *cy = (st->viewport_offset[1] - ((float)st->viewport_y + h * 0.5f)) * -2.0f / h;
+    float dx = st->viewport_offset[0] - ((float)st->viewport_x + w * 0.5f);
+    float dy = st->viewport_offset[1] - ((float)st->viewport_y + h * 0.5f);
+    if (fabsf(dx) < 1.0f) dx /= up;
+    if (fabsf(dy) < 1.0f) dy /= up;
+    *cx = dx * 2.0f / w;
+    *cy = dy * -2.0f / h;
 }
 
 static int wide_is_snapshot(u32 ea, u32 w, u32 h);
@@ -14812,7 +14826,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     vpx[0] = vpx[1] = 1.0f;
     { const u32 bits = vp_branch_dyn() ? st->transform_branch_bits : 0u; memcpy(&vpx[3], &bits, 4); }   /* vp_branch */
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
-    vp_transform(st, &vpx[0], &vpx[1], &vpx[4], &vpx[5]);
+    vp_transform(st, dr && (!dr->rt_off || rs_display_size(dr->rt_w, dr->rt_h)) ? s_rs : 1.0f, &vpx[0], &vpx[1], &vpx[4], &vpx[5]);
     if (dr) { dr->vp_sx = vpx[0]; dr->vp_sy = vpx[1]; dr->vp_dx = vpx[4] * 0.5f * (float)st->viewport_w; dr->vp_dy = vpx[5] * -0.5f * (float)st->viewport_h; }
     /* A scale of 0 with an offset puts the whole draw at one depth: a sky at the far end (Chains of Olympus: its
      * dome is smaller than the level, and hid everybody beyond it). Both 0: never set. */
@@ -16738,7 +16752,7 @@ static int off_ds_get(u32 off, u32 w, u32 h)
     u32 pw, ph;
     float tsx, tsy;
     rs_dims(off, w, h, 1, 0, &pw, &ph, &tsx, &tsy);
-    if (s_shadow > 1.0f && tsx == tsy && tsx > 1.0f && !(w == s_d3d.width && h == s_d3d.height) && !rs_fraction(w, h)) {
+    if (s_shadow > 1.0f && tsx == tsy && tsx > 1.0f && !rs_display_size(w, h) && !rs_fraction(w, h)) {
         static int said;
         if (said++ < 8) printf("[D3D12] shadow map 0x%08X %ux%u drawn at %ux%u%c", off, w, h, pw, ph, 10);
     }

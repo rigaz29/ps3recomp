@@ -26,6 +26,7 @@ import argparse
 import asyncio
 import ipaddress
 import os
+import random
 import struct
 import sys
 import threading
@@ -265,6 +266,16 @@ class Server:
         p.activated.clear()
 
 
+def port_to_try(attempt, first=0):
+    """The port for one more try at a number both TCP and UDP can have: first, then any the system gives, then one at
+    random. The system gives neighbours one after the other, and a range Windows keeps for UDP alone (Hyper-V and the
+    like: 100 ports and more) holds them all."""
+    return first if attempt == 0 else 0 if attempt == 1 else random.randrange(10000, 65000)
+
+
+PORT_TRIES = 40
+
+
 class Running:
     """The server on an event loop of its own (a thread); port the one it took (TCP and UDP)."""
 
@@ -279,8 +290,14 @@ class Running:
             # TCP and UDP on one number. With a port of the system's choosing (0) the number TCP got may be one UDP
             # cannot have (Windows keeps ranges of ports by protocol, for Hyper-V and the like): then another. A port
             # asked for is not changed: players elsewhere are told it.
-            for attempt in range(1 if port else 20):
-                self.server = await asyncio.start_server(lambda r, w: Player(self.srv, r, w).run(), host, port)
+            for attempt in range(1 if port else PORT_TRIES):
+                try:
+                    self.server = await asyncio.start_server(lambda r, w: Player(self.srv, r, w).run(), host,
+                                                             port_to_try(attempt, port))
+                except OSError:
+                    if port or attempt == PORT_TRIES - 1:
+                        raise
+                    continue
                 self.port = self.server.sockets[0].getsockname()[1]
                 try:
                     self.udp, _ = await self.loop.create_datagram_endpoint(lambda: Udp(self.srv),
@@ -289,7 +306,7 @@ class Running:
                 except OSError:
                     self.server.close()
                     await self.server.wait_closed()
-                    if port or attempt == 19:
+                    if port or attempt == PORT_TRIES - 1:
                         raise
             self.srv.udp_port = self.port
 

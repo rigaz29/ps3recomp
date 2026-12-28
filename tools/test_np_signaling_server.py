@@ -102,6 +102,52 @@ class Ports(unittest.TestCase):
         self.assertEqual(tried, [port])
 
 
+class KeptPorts:
+    """While it lasts UDP cannot have a port of the system's choosing, as where Windows keeps the range the system is
+    in for UDP: only one of those picked at random."""
+
+    def __enter__(self):
+        import asyncio
+        self.loop, self.real, self.pick = asyncio.BaseEventLoop, asyncio.BaseEventLoop.create_datagram_endpoint, \
+            srvmod.random.randrange
+        self.free, self.refused = set(), []
+
+        def pick(*a):
+            n = self.pick(*a)
+            self.free.add(n)
+            return n
+
+        async def endpoint(loop, factory, local_addr=None, **kw):
+            if local_addr and local_addr[1] and local_addr[1] not in self.free:
+                self.refused.append(local_addr[1])
+                raise PermissionError(13, "the port is kept")
+            return await self.real(loop, factory, local_addr=local_addr, **kw)
+        self.loop.create_datagram_endpoint = endpoint
+        srvmod.random.randrange = pick
+        return self
+
+    def __exit__(self, *a):
+        self.loop.create_datagram_endpoint = self.real
+        srvmod.random.randrange = self.pick
+
+
+class Ports(unittest.TestCase):
+    def test_a_range_kept_for_udp(self):
+        with KeptPorts() as k:
+            srv = srvmod.start(port=0, log=lambda t: None)
+        self.addCleanup(srv.stop)
+        self.assertTrue(k.refused)
+        self.assertIn(srv.port, k.free)
+
+    def test_a_port_asked_for_is_not_changed(self):
+        with KeptPorts():
+            free = srvmod.start(port=0, log=lambda t: None)
+            port = free.port
+            free.stop()
+        with KeptPorts(), self.assertRaises(OSError):
+            srvmod.start(port=port, log=lambda t: None)
+
+
 class Signaling(unittest.TestCase):
     def setUp(self):
         self.lines = []

@@ -3084,7 +3084,8 @@ static void psoc_mem(double* priv, double* local, double* shared)
 /* The shader build indicator's sources (ovi_*, with the overlay): guest shader jobs
  * queued or being built, and the pipeline cache's build at the start (done of total;
  * total 0 when it is not running). */
-static volatile LONG s_sj_inflight;
+static volatile LONG s_sj_inflight;       /* changed with s_sj_lock held */
+static volatile LONG64 s_sj_busy_since;   /* GetTickCount64 when it last left 0 */
 static volatile LONG s_psoc_done, s_psoc_total;
 
 /* graphics.pipeline_wait (D3D12_PSO_CACHE_WAIT), on by default: the title
@@ -3355,8 +3356,8 @@ static DWORD WINAPI sj_worker(LPVOID arg)
         AcquireSRWLockExclusive(&s_sj_lock);
         j->done = 1;
         WakeAllConditionVariable(&s_sj_done);
-        ReleaseSRWLockExclusive(&s_sj_lock);
         InterlockedDecrement(&s_sj_inflight);
+        ReleaseSRWLockExclusive(&s_sj_lock);
         sj_release(j);
     }
 }
@@ -3416,6 +3417,7 @@ static ShaderJob* sj_submit(const char* src, size_t len, const char* name, const
     AcquireSRWLockExclusive(&s_sj_lock);
     if (s_sj_tail) s_sj_tail->next = j; else s_sj_head = j;
     s_sj_tail = j;
+    if (!s_sj_inflight) InterlockedExchange64(&s_sj_busy_since, (LONG64)GetTickCount64());
     InterlockedIncrement(&s_sj_inflight);   /* before a worker can take it */
     WakeConditionVariable(&s_sj_work);
     ReleaseSRWLockExclusive(&s_sj_lock);
@@ -6859,6 +6861,8 @@ static int ovi_on(void)
     return s_ovi_on;
 }
 
+#define OVI_AFTER_MS 100   /* builds shorter than this are not shown */
+
 static float ovi_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
 
 /* The indicator into premultiplied RGBA at dst (rows OV_W * 4 apart), at most OV_W x
@@ -7359,15 +7363,20 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     if (msg && GetTickCount64() > s_toast_until) msg = NULL;
     const int panel = ovs_on();
     const char* item[2] = { NULL, msg };   /* the frame rate is the panel's */
-    /* The shader build indicator: while jobs are in flight or the pipeline cache is
-     * building, and 0.6 s after, so a short burst does not flicker. */
+    /* The shader build indicator: while the pipeline cache is building, or once jobs have
+     * been in flight for 0.1 s without a pause, and 0.6 s after. A build of a few milliseconds
+     * holds nothing up, and was on screen for 0.6 s all the same: in the fight bench with
+     * every program in the driver's cache, twice, with nothing over 63 ms. With only the
+     * vertex programs there the builds are long (6.4 s in one go), and it stays up. */
     static ULONGLONG ovi_until;
     static char ovi_text[64];
     static float ovi_frac = -1.0f;
     {
         const LONG jobs = InterlockedCompareExchange(&s_sj_inflight, 0, 0);
         const LONG ptot = InterlockedCompareExchange(&s_psoc_total, 0, 0);
-        if (ovi_on() && (jobs > 0 || ptot > 0)) {
+        const int busy = jobs > 0 && (LONG64)GetTickCount64()
+                                     - InterlockedCompareExchange64(&s_sj_busy_since, 0, 0) >= OVI_AFTER_MS;
+        if (ovi_on() && (busy || ptot > 0)) {
             ovi_until = GetTickCount64() + 600;
             if (ptot > 0) {
                 LONG pdone = InterlockedCompareExchange(&s_psoc_done, 0, 0);

@@ -31,6 +31,7 @@
 #include "rsx_vertex_fetch.h"
 #include "rsx_texture_layout.h"
 #include "rsx_tex_replace.h"   /* a port's pictures in place of the guest's textures */
+#include "rsx_shape_hook.h"    /* and of shapes it draws */
 #include "rsx_index_copy.h"
 #include <stdio.h>
 #include <string.h>
@@ -918,6 +919,9 @@ char g_rsx_title_base[128] = "ps3recomp";
 /* graphics.render_thread (RSX_RENDER_THREAD): see "The render thread". 0 off;
  * 1 the walk goes on from render_frame's reset; 2 (on, the default) from the
  * end of the frame, its present included. */
+static u32 s_shape_batch;                       /* moves on with each batch's reset */
+static u32 s_shape_floor;                       /* the records before it are read, or may be: none of them is taken back */
+static int s_shape_on;
 static int s_rt_mode;
 static int s_ovl;               /* graphics.gpu_overlap, decided once before the view heap is made (ovl_decide) */
 static void ovl_decide(void);
@@ -20347,6 +20351,8 @@ static void render_frame(void)
     s_raw_run_valid = 0;
     s_seg_n = 0;
     s_d3d.draw_count = 0;
+    s_shape_batch++;
+    s_shape_floor = 0;
     batch_overflow_note(s_dbg_last_draws, s_cb_next);   /* before vpass_reset, which starts the slots over */
     s_sj_frame_left = sj_frame_budget();   /* the next frame's waits */
     s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
@@ -23595,8 +23601,114 @@ static void rec_arrays_raw(D3D12DrawRecord* dr, int raw, u32 ib0, u32 seg0, u32 
     s_ix_run_valid     = 0;
 }
 
+static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count);
+
+/* Shapes a port has pictures for (rsx_shape_hook.h). */
+static rsx_shape_hooks s_shape_hooks;
+static const rsx_shape_picture* s_shape_quad;   /* while d3d12_draw_arrays records a picture's quad */
+void rsx_d3d12_backend_shape_hooks(const rsx_shape_hooks* hooks)
+{
+    s_shape_on = hooks && hooks->shape;
+    if (s_shape_on) s_shape_hooks = *hooks;
+}
+
+/* The quad's six corners, as upload_tris_vp leaves a draw's: every attribute but its place and its texture coordinate the
+ * constant register's. */
+static u32 upload_shape_quad(const rsx_state* st, const rsx_shape_picture* q)
+{
+    if (!s_d3d.vp_vb_mapped || vb_room(6) < 6) return 0;
+    VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE +
+                            s_d3d.vp_vb_offset);
+    static const u8 right[6] = { 0, 1, 0, 1, 1, 0 }, low[6] = { 0, 0, 1, 0, 1, 1 };
+    for (int k = 0; k < 6; k++, out += 16) {
+        for (int a = 0; a < 16; a++) memcpy(out[a].v, st->vertex_data4f[a], 16);
+        const float x = right[k] ? q->x1 : q->x0, y = low[k] ? q->y1 : q->y0;
+        const float pos[4] = { x, y, 0.0f, 1.0f }, uv[4] = { right[k], low[k], 0.0f, 1.0f };
+        memcpy(out[0].v, pos, 16);
+        memcpy(out[8].v, uv, 16);
+    }
+    s_d3d.vp_vb_offset += 6 * VP_VERT_STRIDE;
+    return 6;
+}
+
+/* 1: the port took this draw. */
+static int shape_draw(u32 primitive, u32 first, u32 count, int indexed)
+{
+    static u32 taken;                       /* the BEGIN/END whose first batch the port took: the rest of it goes too */
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (s_shape_quad || primitive != RSX_PRIMITIVE_TRIANGLES || !st) return 0;
+    if (taken && taken == st->begin_epoch && s_d3d.merge_first_end == first) {
+        s_d3d.merge_first_end = first + count;
+        return 1;
+    }
+    if (count - 1u > 255u ||
+        !(s_shape_hooks.corners[count >> 5] >> (count & 31) & 1u) || !st->vertex_attribs[0].enabled ||
+        st->vp_ucode_bytes < 16 || !s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig)
+        return 0;
+    float c[RSX_SHAPE_CORNERS][4];
+    const u32 n = count < RSX_SHAPE_CORNERS ? count : RSX_SHAPE_CORNERS;
+    for (u32 k = 0; k < n; k++) {
+        const u32 i = indexed ? read_guest_index(st, first + k) : first + k;
+        float v[4];
+        rsx_fetch_attrib(st, 0, i, v);
+        c[k][0] = v[0]; c[k][1] = v[1];
+        c[k][2] = c[k][3] = 0.0f;
+        if (st->vertex_attribs[8].enabled) { rsx_fetch_attrib(st, 8, i, v); c[k][2] = v[0]; c[k][3] = v[1]; }
+    }
+    rsx_shape s;
+    s.id = rsx_tex_xxh64(c, n * sizeof c[0], count);
+    s.corners = count;
+    s.record = s_d3d.draw_count;
+    s.back = s_d3d.draw_count < MAX_DRAWS && s_d3d.draw_count > s_shape_floor ? s_d3d.draw_count - s_shape_floor : 0;
+    s.batch = s_shape_batch;
+    s.constants = (const float (*)[4])st->vertex_constants;
+    rsx_shape_picture q;
+    memset(&q, 0, sizeof q);
+    if (!s_shape_hooks.shape(&s, &q)) return 0;
+    if (q.undo && q.undo <= s.back) {
+        s_d3d.draw_count -= q.undo;
+        for (u32 i = 0; i < q.undo; i++) s_d3d.draws[s_d3d.draw_count + i].indexed = s_d3d.draws[s_d3d.draw_count + i].raw = 0;
+        while (s_fg.obj_n && s_fg.obj[s_fg.obj_n - 1] >= s_d3d.draw_count) s_fg.obj_n--;
+        s_raw_run_valid = s_ix_run_valid = 0;
+    }
+    s_d3d.merge_prev_draw = 0;
+    s_d3d.merge_first_end = first + count;
+    taken = st->begin_epoch;
+    if (!q.draw) return 1;
+    static rsx_state alt;                   /* the draw's state with the picture's changes; the recording thread's */
+    alt = *st;
+    alt.vertex_constants_gen = 0;           /* not the bank the last record copied */
+    for (u32 i = 0; i < q.nset && i < 8; i++)
+        if (q.set[i].reg < RSX_MAX_VERTEX_CONSTANTS) memcpy(alt.vertex_constants[q.set[i].reg], q.set[i].v, 16);
+    const int bound = s_d3d.tex_bound;
+    u8 unit0[sizeof s_d3d.cur_texs[0]];
+    memcpy(unit0, &s_d3d.cur_texs[0], sizeof unit0);
+    s_d3d.cur_texs[0].off = s_d3d.cur_texs[0].raw = q.tex;
+    s_d3d.cur_texs[0].w = q.w;
+    s_d3d.cur_texs[0].h = q.h;
+    s_d3d.cur_texs[0].fmt = 0x85;           /* A8R8G8B8, swizzled */
+    s_d3d.cur_texs[0].ctrl1 = 0xAAE4;       /* its channels as they are */
+    s_d3d.cur_texs[0].mips = 1;
+    s_d3d.cur_texs[0].cube = 0;
+    s_d3d.cur_texs[0].depth = 1;
+    s_d3d.cur_texs[0].set = 1;
+    s_d3d.cur_texs[0].addr = (s_d3d.cur_texs[0].addr & ~0xF0F0Fu) | 0x30303u;   /* its edge's colour outside */
+    s_d3d.tex_bound = 1;
+    s_d3d.current_rsx_state = &alt;
+    s_shape_quad = &q;
+    d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 6);
+    s_shape_quad = NULL;
+    s_d3d.current_rsx_state = st;
+    s_d3d.tex_bound = bound;
+    memcpy(&s_d3d.cur_texs[0], unit0, sizeof unit0);
+    s_d3d.merge_prev_draw = 0;
+    s_d3d.merge_first_end = first + count;
+    return 1;
+}
+
 static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 {
+    if (s_shape_on && shape_draw(primitive, first, count, 0)) return;
     if (s_rt_mode > 0) rt_publish();   /* RSX_RENDER_THREAD: the records before the last are done */
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
@@ -23751,7 +23863,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             last->begin_epoch == s_d3d.current_rsx_state->begin_epoch;
         u32 emitted = 0;
         int raw_used = 0;
-        if (!lines && arrays_raw_on(s_d3d.current_rsx_state) && (!mid_stream || last->raw)) {
+        if (!lines && !s_shape_quad && arrays_raw_on(s_d3d.current_rsx_state) && (!mid_stream || last->raw)) {
             const int cont = list && raw_can_continue(first);
             emitted = upload_arrays_vp_raw(s_d3d.current_rsx_state, primitive, origin, first, count, cont);
             raw_used = emitted != 0;
@@ -23764,7 +23876,8 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             }
         }
         if (!raw_used)
-            emitted = list ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
+            emitted = s_shape_quad ? upload_shape_quad(s_d3d.current_rsx_state, s_shape_quad)
+                    : list ? upload_tris_vp(s_d3d.current_rsx_state, first, count)
                            : upload_strip_vp(s_d3d.current_rsx_state, origin, first, count, fan);
         /* RSX splits one primitive stream across several DRAW_ARRAYS entries
          * inside a single BEGIN/END (each carries at most 256 vertices), and the
@@ -23902,6 +24015,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 
 static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
 {
+    if (s_shape_on && shape_draw(primitive, first, count, 1)) return;
     if (s_rt_mode > 0) rt_publish();   /* RSX_RENDER_THREAD: the records before the last are done */
     /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
      * carries no draw batches" can be checked against "the backend is told
@@ -24738,6 +24852,14 @@ static int rec_tex_from_guest(const D3D12DrawRecord* r, int u)
     }
     return 1;
 }
+/* How many of the batch's n records are final: all but the last, which may still be extended, and with a port's shape hook
+ * (rsx_shape_hook.h) all but the last few, which it may take back. */
+static u32 rec_final(u32 n)
+{
+    const u32 keep = s_shape_on ? RSX_SHAPE_UNDO : 1u, upto = n > keep ? n - keep : 0u;
+    if (upto > s_shape_floor) s_shape_floor = upto;
+    return upto;
+}
 static void d3d12_copy_write_observed(u32 ea, u32 bytes)
 {
     const int rule = copy_tex_barrier();
@@ -24774,6 +24896,7 @@ static void d3d12_copy_write_observed(u32 ea, u32 bytes)
     s_d3d.merge_prev_draw = 0;   /* the records so far are final */
     s_ix_run_valid = 0;
     s_raw_run_valid = 0;
+    s_shape_floor = n;
     rt_excl_begin();
     rf_ahead_force(n);
     rt_excl_end();
@@ -24878,7 +25001,7 @@ static void rt_publish(void)
     if (s_rt_mode == 3) return;       /* the walk records ahead itself */
     const u32 n = s_d3d.draw_count < MAX_DRAWS ? s_d3d.draw_count : MAX_DRAWS;
     if (n < 2) return;
-    const u32 upto = n - 1;            /* the last record may still be extended */
+    const u32 upto = rec_final(n);
     if ((LONG)upto <= s_rt_pub) return;
     InterlockedExchange(&s_rt_pub, (LONG)upto);
     if (upto >= s_rt_woke + RF_AHEAD_MIN && rt_get(&s_rt_sleeping)) {
@@ -24977,7 +25100,7 @@ void rsx_d3d12_backend_record_ahead(void)
         rt_excl_begin();
         zq_poll(); mwb_poll();
         const u32 n3 = s_d3d.draw_count < MAX_DRAWS ? s_d3d.draw_count : MAX_DRAWS;
-        if (n3 >= 2 && rf_ahead_on()) rf_ahead(n3 - 1, 0);
+        if (n3 >= 2 && rf_ahead_on()) rf_ahead(rec_final(n3), 0);
         rt_excl_end();
         return;
     }
@@ -24986,7 +25109,7 @@ void rsx_d3d12_backend_record_ahead(void)
     if (!s_d3d.initialized || !rf_ahead_on()) return;
     const u32 n = s_d3d.draw_count < MAX_DRAWS ? s_d3d.draw_count : MAX_DRAWS;
     if (n < 2) return;
-    rf_ahead(n - 1, 0);               /* the last record may still be extended */
+    rf_ahead(rec_final(n), 0);
 }
 
 void rsx_d3d12_backend_present(void)

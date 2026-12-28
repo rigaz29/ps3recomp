@@ -330,6 +330,7 @@ typedef struct {
     /* A colour target in main memory (rec_mwb): its offset (0 = none), pitch,
      * clip and SET_SURFACE_FORMAT, for the write-back at the batch's end. */
     u32   mwb_off, mwb_pitch, mwb_w, mwb_h, mwb_fmt;
+    u8    hud_next;     /* a clear: the scene is whole and its HUD next, as the display's own (cam_from_places) */
     u8    wide_cam;     /* display.ultrawide: draws the scene through the title's camera */
     u8    wide_flat;    /* and what is flat over it, in the 16:9 in the middle (rsx_d3d12_backend_flat_register) */
 } D3D12DrawRecord;
@@ -579,7 +580,8 @@ static int grow_later(void)
  * descriptors (t0-t15) so multi-unit fragment programs see all their
  * textures. */
 #define AO_SRV       (DS_SRV_BASE + 2 * MAX_OFF_DS)   /* then ambient occlusion's own target (ao_draw) */
-#define DRAW_SRV_BASE ((AO_SRV + 1 + 31) & ~31)
+#define FG_DEPTH_SRV (AO_SRV + 1)   /* and the scene's depth as taken for FSR (cam_objects) */
+#define DRAW_SRV_BASE ((FG_DEPTH_SRV + 1 + 31) & ~31)
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * VP_TEX_UNITS)
 static unsigned s_draw_srv = DRAW_SRV_BASE;   /* this batch's windows: the second half every other batch with gpu_overlap */
 
@@ -664,6 +666,7 @@ typedef struct {
     int uses_cam;           /* reads the title's camera (rsx_d3d12_backend_camera_register) */
     int uses_also;          /* or the same matrix at another constant (rsx_d3d12_backend_camera_also) */
     int uses_flat;          /* reads its flat matrix (rsx_d3d12_backend_flat_register) */
+    int skins;              /* takes constants by an index in its vertices: joints */
     int uses_prev;          /* and last frame's: it draws what moves */
     char* hlsl;             /* the decompiled source, for vp_vs_raw */
     ID3DBlob* vs_raw;       /* raw-fetch variant, compiled on first use */
@@ -1217,7 +1220,7 @@ static void rdoc_request(void)
  * The swap chain goes behind the proxy before anything asks it for a buffer; the
  * context waits for the first frame, when the window's size is known. */
 #define FG_OBJ_MAX   1024      /* draws of what moves in a frame */
-#define FG_OBJ_PSOS  16        /* programs that draw them */
+#define FG_OBJ_PSOS  64        /* programs that draw them */
 #define FG_OBJ_NONE  60000.0f  /* in the target, where nothing moves */
 #define FG_OBJ_BIAS  (-64)     /* their depth against the scene's, from another program's arithmetic */
 static int s_fg_mode;       /* 0 off, 1 passthrough, 2 on */
@@ -1257,6 +1260,7 @@ static struct {
     ID3D12Resource* hud_out[2]; /* that at the window's size, a frame about */
     u32 hud_i;
     u32 obj[FG_OBJ_MAX];        /* this frame's records of what moves */
+    u32 obj_cb[FG_OBJ_MAX];     /* and with rsx_d3d12_backend_camera_model their slots, the last frame's constants in the next */
     u32 obj_n;
     int obj_drawn;
     ID3D12Resource* obj_rt;     /* their motion, R16G16_FLOAT */
@@ -1287,6 +1291,123 @@ void rsx_d3d12_backend_camera_also(int reg)
     if (s_fg.also_n < 4) s_fg.also[s_fg.also_n++] = reg;
 }
 
+/* A title whose programs have no world-to-clip matrix, only the projection at cam_reg and at model_reg each piece's own to
+ * the camera (rsx_d3d12_backend_camera_model): the views its cameras have had, by the camera's object, and this frame's
+ * scene by the place its pieces' own origin has before the camera. */
+#define CAM_OBJECTS 16
+#define CAM_VIEWS   8
+#define CAM_PLACES  256
+static struct {
+    SRWLOCK lock;
+    int model_reg;
+    u64 clock;
+    struct { u32 id; u32 n; u64 used; float v[CAM_VIEWS][16]; } obj[CAM_OBJECTS];
+    u32 places;
+    struct { float at[3]; u32 n; float proj[16], z_scale, z_offset; } place[CAM_PLACES];
+    u32 found, lost;
+    float view[16];             /* this frame's, and the last's */
+    int view_ok;
+    int objects;                /* what moves on its own is drawn again for its motion (cam_objects) */
+    int draw;                   /* recording: 1 the scene's draw being made, 2 and it has joints */
+} s_view = { SRWLOCK_INIT, -1 };
+
+void rsx_d3d12_backend_camera_model(int reg) { s_view.model_reg = reg; }
+
+void rsx_d3d12_backend_camera_view(u32 id, const float view[16])
+{
+    if (!FG_INPUTS()) return;
+    AcquireSRWLockExclusive(&s_view.lock);
+    int at = 0;
+    for (int i = 0; i < CAM_OBJECTS; i++) {
+        if (s_view.obj[i].n && s_view.obj[i].id == id) { at = i; break; }
+        if (s_view.obj[i].used < s_view.obj[at].used) at = i;
+    }
+    if (!s_view.obj[at].n || s_view.obj[at].id != id) { s_view.obj[at].id = id; s_view.obj[at].n = 0; }
+    const u32 n = s_view.obj[at].n;
+    s_view.obj[at].used = ++s_view.clock;
+    if (!n || memcmp(s_view.obj[at].v[(n - 1) % CAM_VIEWS], view, 64)) {
+        memcpy(s_view.obj[at].v[n % CAM_VIEWS], view, 64);
+        s_view.obj[at].n = n + 1 < 2 * CAM_VIEWS ? n + 1 : CAM_VIEWS + (n + 1) % CAM_VIEWS;
+    }
+    ReleaseSRWLockExclusive(&s_view.lock);
+}
+
+/* One draw of the scene as it is recorded: its projection p and its own matrix m. */
+static void cam_place(const float* p, const float* m, float z_scale, float z_offset)
+{
+    if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f || m[15] != 1.0f) return;
+    for (u32 i = 0; i < s_view.places; i++)
+        if (s_view.place[i].at[0] == m[12] && s_view.place[i].at[1] == m[13] && s_view.place[i].at[2] == m[14]) {
+            s_view.place[i].n++;
+            return;
+        }
+    if (s_view.places >= CAM_PLACES) return;
+    const u32 i = s_view.places++;
+    memcpy(s_view.place[i].at, m + 12, 12);
+    memcpy(s_view.place[i].proj, p, 64);
+    s_view.place[i].z_scale = z_scale;
+    s_view.place[i].z_offset = z_offset;
+    s_view.place[i].n = 1;
+}
+
+static void cam_objects(const float was[16], const float now[16]);
+static void cam_object(const D3D12DrawRecord* dr, u32 slot);
+static void cam_objects_flip(void);
+
+/* The scene is recorded, the picture's depth in zeta_off. The level itself is made at the world's origin, in many pieces:
+ * the view that puts the origin where most of them have theirs is this frame's, whichever frame the game's own code has
+ * come to since. None: no camera, and the frame is scaled without the upscaler. */
+static void cam_from_places(u32 zeta_off)
+{
+    u32 best = 0;
+    float cam[16], view[16];
+    AcquireSRWLockShared(&s_view.lock);
+    for (int o = 0; o < CAM_OBJECTS; o++) {
+        const u32 have = s_view.obj[o].n < CAM_VIEWS ? s_view.obj[o].n : CAM_VIEWS;
+        for (u32 k = 0; k < have; k++) {
+            const float* v = s_view.obj[o].v[k];
+            for (u32 i = 0; i < s_view.places; i++) {
+                const float* a = s_view.place[i].at;
+                const float far_off = fabsf(a[0]) + fabsf(a[1]) + fabsf(a[2]);
+                if (s_view.place[i].n <= best || far_off == 0.0f) continue;
+                if (fabsf(a[0] - v[12]) + fabsf(a[1] - v[13]) + fabsf(a[2] - v[14]) > 1e-6f * far_off + 1e-5f) continue;
+                best = s_view.place[i].n;
+                memcpy(view, v, sizeof view);
+                for (int r = 0; r < 4; r++)
+                    for (int c = 0; c < 4; c++) {
+                        float x = 0.0f;
+                        for (int j = 0; j < 4; j++) x += v[r * 4 + j] * s_view.place[i].proj[j * 4 + c];
+                        cam[r * 4 + c] = x;
+                    }
+                s_fg.z_scale = s_view.place[i].z_scale;
+                s_fg.z_offset = s_view.place[i].z_offset;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&s_view.lock);
+    float was[16];
+    const int was_ok = s_view.view_ok;
+    memcpy(was, s_view.view, sizeof was);
+    s_view.view_ok = best != 0;
+    if (best) {
+        memcpy(s_view.view, view, sizeof view);
+        if (was_ok && s_view.objects) cam_objects(was, view);
+        memcpy(s_fg.cam, cam, sizeof cam);
+        s_fg.depth_off = zeta_off;
+        s_fg.cam_ok = 1;
+        s_view.found++;
+    } else s_view.lost++;
+    static int log = -1;
+    if (log < 0) log = getenv("D3D12_CAMERA_LOG") != NULL;
+    if (log && (!best || s_view.found % 300 == 1)) {
+        u32 most = 0;
+        for (u32 i = 1; i < s_view.places; i++) if (s_view.place[i].n > s_view.place[most].n) most = i;
+        printf("[camera] %s: %u draws at one place, %u places, the most at one %u (%.3f %.3f %.3f); found %u, lost %u%c",
+               best ? "found" : "LOST", best, s_view.places, s_view.places ? s_view.place[most].n : 0, s_view.place[most].at[0],
+               s_view.place[most].at[1], s_view.place[most].at[2], s_view.found, s_view.lost, 10);
+    }
+}
+
 void rsx_d3d12_backend_flat_register(int reg, int local_reg)
 {
     s_flat_reg = reg;
@@ -1307,6 +1428,8 @@ static void fg_start(void)
     s_fg_anr = ps3_settings_ieq(m, "anr");
     const int mode = ps3_settings_ieq(m, "on") || s_fg_anr ? 2 : ps3_settings_ieq(m, "passthrough") ? 1 : 0;
     if (!ps3_settings_bool("graphics", "frame_generation_objects", "D3D12_FG_OBJECTS", 1)) s_fg.prev_reg = -1;
+    s_view.objects = s_view.model_reg >= 0 &&
+                     ps3_settings_bool("graphics", "frame_generation_objects", "D3D12_FG_OBJECTS", 1);
     if (rsx_d3d12_backend_wide_ratio() != 1.0f) s_fg.prev_reg = -1;   /* 21:9: it left noise on Kratos in close-ups; cause not found */
     if (ps3_settings_ieq(m, "dlss")) {
         if (s_fsr3_refused) printf("[D3D12] frame generation: off, %s%c", s_fsr3_refused, 10);
@@ -9618,6 +9741,23 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
                 }
                 shown++;
             }
+            /* RSX_CAP_VC=<first>:<n>: those constants of every draw. */
+            {
+                const char* e = getenv("RSX_CAP_VC");
+                int vf = 0, vn = 0;
+                if (e && sscanf(e, "%d:%d", &vf, &vn) == 2 && vf >= 0 && vn > 0 && vf + vn <= RSX_MAX_VERTEX_CONSTANTS) {
+                    fprintf(mf, "--- vp constants %d to %d of every draw ---\n", vf, vf + vn - 1);
+                    for (u32 d = 0; d < ndraws && d < MAX_DRAWS; d++) {
+                        const D3D12DrawRecord* r = &s_d3d.draws[d];
+                        if (r->is_clear || r->is_blit) continue;
+                        const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped
+                            + ((u64)par * VP_CB_SLOTS + r->cb_slot) * VP_CB_STRIDE);
+                        fprintf(mf, "vc%03u vs=%d rt=%X", d, r->vs_idx, r->rt_off);
+                        for (int i = vf * 4; i < (vf + vn) * 4; i++) fprintf(mf, " %.6g", c[i]);
+                        fprintf(mf, "\n");
+                    }
+                }
+            }
             /* The draws with a depth bounds test (God of War: Ascension's screen
              * mask passes): the first one's whole bank, then for each of the next
              * the slots that differ from it. */
@@ -10094,6 +10234,7 @@ static int vp_get_vs(const rsx_state* st)
           if (strstr(hlsl, k)) s_d3d.vp_vs[slot].uses_also = 1;
       }
       snprintf(k, sizeof k, "vp_c[%d]", s_fg.prev_reg);
+      s_d3d.vp_vs[slot].skins = strstr(hlsl, "vp_c[(") != NULL;
       s_d3d.vp_vs[slot].uses_prev = s_fg.prev_reg >= 0 && strstr(hlsl, k) != NULL; }
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
     memo_idx = slot;
@@ -10234,6 +10375,39 @@ static char* vp_motion_text(const char* hlsl, size_t* len)
 {
     size_t n = 0;
     char* raw = vp_raw_text(hlsl, &n);
+    if (s_view.model_reg >= 0) {
+        /* The program run twice, first with the last frame's constants, which are in the slot after (cam_objects). */
+        static const char cb_end[] = "    float4 vp_fk[16];\n", regs[] = "    float4 r[32]; float4 o[16];\n";
+        static const char cb_was[] = "    float4 vp_pad[14];\n    float4 vp_p[512];\n";
+        static const char open[] = "    float4 was;\n    {\n", close[] = "    was = o[0];\n    }\n",
+                          out[] = "    o[7] = o[0];\n    o[8] = was;\n";
+        const char* cb = raw ? strstr(raw, cb_end) : NULL;
+        const char* b0 = cb ? strstr(cb, regs) : NULL;
+        const char* b1 = b0 ? strstr(b0, "    VSOutput Out;\n") : NULL;
+        char* src = b1 ? (char*)malloc(2 * n + 512) : NULL;
+        if (src) {
+            size_t o = 0;
+#define PUT(s, l) do { memcpy(src + o, (s), (l)); o += (l); } while (0)
+            cb += sizeof cb_end - 1;
+            PUT(raw, (size_t)(cb - raw));
+            PUT(cb_was, sizeof cb_was - 1);
+            PUT(cb, (size_t)(b0 - cb));
+            PUT(open, sizeof open - 1);
+            const size_t body = o;
+            PUT(b0, (size_t)(b1 - b0));
+            for (size_t i = body; i + 5 <= o; i++)
+                if (!memcmp(src + i, "vp_c[", 5)) src[i + 3] = 'p';
+            PUT(close, sizeof close - 1);
+            PUT(b0, (size_t)(b1 - b0));
+            PUT(out, sizeof out - 1);
+            PUT(b1, strlen(b1));
+#undef PUT
+            src[o] = 0;
+            *len = o;
+        }
+        free(raw);
+        return src;
+    }
     const char* at = raw ? strstr(raw, "    VSOutput Out;\n") : NULL;
     if (!at) { free(raw); return NULL; }
     const int c = s_fg.cam_reg, p = s_fg.prev_reg, a = s_fg.prev_attr;
@@ -14713,6 +14887,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     const rsx_state* st = s_d3d.current_rsx_state;
     s_cbimg_ok = 0;
     s_cbimg_raw = 0;
+    s_view.draw = 0;
     if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
     /* b1 as of this draw: fp_alpha, and the program's inline constants as
      * the guest has patched them for it, in a slot as long as they need.
@@ -14898,14 +15073,23 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
      * a flat matrix. */
     {
         const int cam = dr && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam;
-        if (cam && !s_rec_hud && dr->zeta_off && !(dr->rt_off & DISP_RT_TAG) && dr->rt_w == s_d3d.width &&
-            dr->rt_h == s_d3d.height)
+        u32 ax = 1, ay = 1;
+        if (dr && s_view.model_reg >= 0) rsx_aa_grid(dr->rt_fmt, &ax, &ay);   /* a surface held in samples */
+        const int whole = dr && dr->rt_w == s_d3d.width * ax && dr->rt_h == s_d3d.height * ay;
+        if (cam && !s_rec_hud && dr->zeta_off && !(dr->rt_off & DISP_RT_TAG) && whole) {
             s_rec_scene_n++;
+            const float* m = c + s_fg.cam_reg * 4;
+            if (s_view.model_reg >= 0 && FG_INPUTS() && (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f)) {
+                cam_place(m, c + s_view.model_reg * 4, vpx[2], vpx[6]);
+                if (s_view.objects && st->depth_mask) s_view.draw = s_d3d.vp_vs[vs_idx].skins ? 2 : 1;
+            }
+        }
         if (cam && s_rec_hud) s_rec_hud_cam++;
         /* The upscaler's jitter, on what draws the scene at any of its sizes (a shadow atlas is not 16:9), and not
          * on the HUD or a menu: s_rec_hud. */
         const int also = dr && dr->zeta_off && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_also;
-        if (s_up.ready && (cam || also) && !s_rec_hud && s_rec_scene_last && dr->rt_w * 9u == dr->rt_h * 16u) {
+        if (s_up.ready && (cam || also) && !s_rec_hud && s_rec_scene_last &&
+            (dr->rt_w * 9u == dr->rt_h * 16u || (ax != ay && whole))) {
             vpx[4] += s_up.cx;
             vpx[5] += s_up.cy;
         }
@@ -14956,7 +15140,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             !wide_is_snapshot(dr->tex[0].off, dr->tex[0].w, dr->tex[0].h))
             vpx[7] = -1.0f / s_wide;
     }
-    if ((FG_INPUTS() || s_ao) && !s_fg.cam_ok && dr && dr->zeta_off && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
+    if ((FG_INPUTS() || s_ao) && s_view.model_reg < 0 && !s_fg.cam_ok && dr && dr->zeta_off && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
         vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) {
         const float* m = c + s_fg.cam_reg * 4;
         if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f) {
@@ -14971,6 +15155,147 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         s_d3d.vp_vs[vs_idx].uses_prev)
         s_fg.obj[s_fg.obj_n++] = slot;
     s_cbimg_ok = 1;
+}
+
+/* What moves on its own (rsx_d3d12_backend_camera_model): the camera's motion is not its, and an upscaler or frame
+ * generation tears it. Each draw of the scene that writes depth is kept with its constants, joints and all, for a frame.
+ * When the scene is whole, a draw is looked for in the frame before by its program and vertices, and if it has moved
+ * against the world, or has joints, it is drawn again for its motion alone (fg_objects), by its own program with this
+ * frame's constants and the last one's: a slot of each, one after the other. */
+#define CAM_BANKS 768
+#define CAM_DRAWS 1024
+#define CAM_JOINTS 44           /* matrices after a piece's own */
+#define CAM_TAIL  (VP_CB_RAW_OFF + VP_CB_RAW_BYTES - RSX_MAX_VERTEX_CONSTANTS * 16)   /* a slot after its constants */
+typedef struct { u64 key; u32 bank, slot, gen; int joints; u8 tail[CAM_TAIL]; } CamDraw;
+static struct { u32 n, banks, last_gen; CamDraw* d; float (*bank)[RSX_MAX_VERTEX_CONSTANTS * 4]; } s_cam_f[2];
+static int s_cam_i;
+
+static void cam_object(const D3D12DrawRecord* dr, u32 slot)
+{
+    const rsx_state* st = s_d3d.current_rsx_state;
+    if (!s_cam_f[s_cam_i].d) {
+        s_cam_f[s_cam_i].d = (CamDraw*)malloc(CAM_DRAWS * sizeof(CamDraw));
+        s_cam_f[s_cam_i].bank = malloc(CAM_BANKS * sizeof *s_cam_f[0].bank);
+        if (!s_cam_f[s_cam_i].d || !s_cam_f[s_cam_i].bank) { s_view.objects = 0; return; }
+    }
+    if (!st || s_cam_f[s_cam_i].n >= CAM_DRAWS) return;
+    if (!s_cam_f[s_cam_i].banks || !s_cbimg_bank || s_cbimg_bank != s_cam_f[s_cam_i].last_gen) {
+        if (s_cam_f[s_cam_i].banks >= CAM_BANKS) return;
+        memcpy(s_cam_f[s_cam_i].bank[s_cam_f[s_cam_i].banks++], s_cbimg, RSX_MAX_VERTEX_CONSTANTS * 16);
+        s_cam_f[s_cam_i].last_gen = s_cbimg_bank;
+    }
+    CamDraw* d = &s_cam_f[s_cam_i].d[s_cam_f[s_cam_i].n++];
+    u64 k = 14695981039346656037ull;
+#define MIX(x) (k = (k ^ (u64)(x)) * 1099511628211ull)
+    MIX(dr->vs_idx);
+    MIX(st->index_array_offset);
+    for (int i = 0; i < 16; i++)
+        if (st->vertex_attribs[i].enabled && st->vertex_attribs[i].stride) MIX(st->vertex_attribs[i].offset);
+#undef MIX
+    d->key = k;
+    d->bank = s_cam_f[s_cam_i].banks - 1;
+    d->slot = slot;
+    d->gen = s_cb_gen;
+    d->joints = s_view.draw == 2;
+    memcpy(d->tail, s_cbimg + RSX_MAX_VERTEX_CONSTANTS * 16, CAM_TAIL);
+}
+
+static void cam_objects_flip(void)
+{
+    s_cam_i ^= 1;
+    s_cam_f[s_cam_i].n = s_cam_f[s_cam_i].banks = 0;
+}
+
+static int ao_m4_inverse(const double a[4][4], double out[4][4]);
+
+/* m, a matrix to the camera, is w of the last frame's turned with the camera alone. */
+static int cam_still(const float* w, const float* m, const double turn[4][4])
+{
+    const double size = fabs(m[0]) + fabs(m[1]) + fabs(m[2]);
+    const double most[4] = { 2e-4 * size, 2e-4 * size, 2e-4 * size, 0.02 + 2e-5 * (fabs(m[12]) + fabs(m[13]) + fabs(m[14])) };
+    for (int r = 3; r >= 0; r--)
+        for (int c = 0; c < 3; c++) {
+            const double x = w[r * 4] * turn[0][c] + w[r * 4 + 1] * turn[1][c] + w[r * 4 + 2] * turn[2][c] + w[r * 4 + 3] * turn[3][c];
+            if (!(fabs(x - m[r * 4 + c]) <= most[r])) return 0;
+        }
+    return 1;
+}
+
+/* The same of the matrices after it, a draw's joints: each has stayed as it was, or been turned with the camera. */
+static int cam_joints_still(const float* w, const float* m, const double turn[4][4])
+{
+    for (int j = 0; j < CAM_JOINTS; j++, w += 16, m += 16)
+        if (memcmp(w, m, 64) && !cam_still(w, m, turn)) return 0;
+    return 1;
+}
+
+/* The views the last frame's scene and this one's were drawn with. */
+static void cam_objects(const float was[16], const float now[16])
+{
+    static int share_slots = 0;
+    if (!share_slots) {
+        const char* e = getenv("D3D12_CB_SLOTS");
+        const int n = e ? atoi(e) : 0;
+        share_slots = n > 0 && n < VP_CB_SLOTS ? n : VP_CB_SLOTS;
+    }
+    const double t0 = perf_now();
+    double a[4][4], inv[4][4], turn[4][4];      /* from before the camera of then to before the one of now, for what stands still */
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) a[r][c] = was[r * 4 + c];
+    if (!ao_m4_inverse(a, inv)) return;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            turn[r][c] = 0.0;
+            for (int j = 0; j < 4; j++) turn[r][c] += inv[r][j] * now[j * 4 + c];
+        }
+    const u32 base = (u32)s_view.model_reg * 4;
+    const int p = s_cam_i ^ 1;
+    static u8 taken[CAM_DRAWS];
+    memset(taken, 0, s_cam_f[p].n);
+    u32 joints = 0, moved = 0, none = 0;
+    for (u32 i = 0; i < s_cam_f[s_cam_i].n && s_fg.obj_n < FG_OBJ_MAX; i++) {
+        const CamDraw* d = &s_cam_f[s_cam_i].d[i];
+        if (d->gen != s_cb_gen) continue;       /* a batch that is drawn already */
+        const float* m = s_cam_f[s_cam_i].bank[d->bank] + base;
+        int at = -1;
+        double near_to = 1e30;
+        for (u32 j = 0; j < s_cam_f[p].n; j++) {
+            if (s_cam_f[p].d[j].key != d->key || taken[j]) continue;
+            const float* w = s_cam_f[p].bank[s_cam_f[p].d[j].bank] + base;
+            double far_off = 0.0;
+            for (int c = 0; c < 3; c++)
+                far_off += fabs(w[12] * turn[0][c] + w[13] * turn[1][c] + w[14] * turn[2][c] + w[15] * turn[3][c] - m[12 + c]);
+            if (far_off < near_to) { near_to = far_off; at = (int)j; }
+            if (far_off == 0.0) break;
+        }
+        if (at < 0) { none++; continue; }
+        taken[at] = 1;
+        const float* w = s_cam_f[p].bank[s_cam_f[p].d[at].bank] + base;
+        if (cam_still(w, m, turn) && (!d->joints || cam_joints_still(w + 16, m + 16, turn))) continue;
+        if (s_cb_next + 2 > (u32)share_slots) break;
+        const u32 cs = s_cb_next;
+        s_cb_next += 2;
+        char* dst = (char*)s_d3d.vp_cb_mapped + ((u64)s_d3d.vp_parity * VP_CB_SLOTS + cs) * VP_CB_STRIDE;
+        memcpy(dst, s_cam_f[s_cam_i].bank[d->bank], RSX_MAX_VERTEX_CONSTANTS * 16);
+        memcpy(dst + RSX_MAX_VERTEX_CONSTANTS * 16, d->tail, CAM_TAIL);
+        /* Of the last frame's what moves a vertex: the camera's, the piece's own and its joints. */
+        const u32 from = (u32)(s_fg.cam_reg < s_view.model_reg ? s_fg.cam_reg : s_view.model_reg);
+        const u32 to = (u32)s_view.model_reg + 4 * (1 + CAM_JOINTS);
+        memcpy(dst + VP_CB_STRIDE + from * 16, s_cam_f[p].bank[s_cam_f[p].d[at].bank] + from * 4, (to - from) * 16);
+        s_fg.obj[s_fg.obj_n] = d->slot;
+        s_fg.obj_cb[s_fg.obj_n++] = cs;
+        if (d->joints) joints++; else moved++;
+    }
+    static int log = -1;
+    static u32 frames;
+    static double spent;
+    spent += perf_now() - t0;
+    if (log < 0) log = getenv("D3D12_CAMERA_LOG") != NULL;
+    if (log && ++frames == 300) {
+        printf("[camera] %u draws, %u banks: %u with joints and %u moved are drawn again, %u were not in the last frame; %.2f ms%c",
+               s_cam_f[s_cam_i].n, s_cam_f[s_cam_i].banks, joints, moved, none, spent * 1000.0 / 300.0, 10);
+        spent = 0.0;
+        frames = 0;
+    }
 }
 
 /* The slot made by vp_record_cb (and vp_record_raw_cb for a raw draw) to the draw: the last written one of this
@@ -14993,6 +15318,7 @@ static int vp_cb_commit(D3D12DrawRecord* dr, u32 slot)
     dr->cb_slot = 0;                        /* no image made: a slot of the half, as a record's own was */
     if (!s_cbimg_ok || slot >= MAX_DRAWS) return 1;
     s_cbimg_ok = 0;
+    if (s_view.draw && dr->raw) cam_object(dr, slot);
     const u32 bank_bytes = RSX_MAX_VERTEX_CONSTANTS * 16;
     const int same_bank = s_cbimg_bank && s_cbimg_bank == s_cblast_bank;
     if (share && s_cblast_gen == s_cb_gen && s_cblast_raw == s_cbimg_raw &&
@@ -16257,8 +16583,10 @@ static int fg_targets(void)
         if (FAILED(dev->lpVtbl->CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, NULL, &IID_ID3D12Resource, (void**)&s_fg.depth)))
             return 0;
+        if (s_view.objects)
+            srv_write(FG_DEPTH_SRV, s_fg.depth, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
     }
-    if (!s_fg.obj_rt && s_fg.prev_reg >= 0) {
+    if (!s_fg.obj_rt && (s_fg.prev_reg >= 0 || s_view.objects)) {
         rd.Width = s_d3d.pw; rd.Height = s_d3d.ph;
         rd.Format = DXGI_FORMAT_R16G16_FLOAT;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -17251,6 +17579,8 @@ static void d3d12_flip_observed(u32 buffer_id)
         }
     }
     s_rec_scene_n = 0;
+    s_view.places = 0;
+    if (s_view.objects) cam_objects_flip();
     s_rec_hud = 0;
     s_rec_hud_cam = 0;
     guest_peek_poke();
@@ -19511,7 +19841,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                 if (dr->zq_op) { zq_op_replay(dr); continue; }
                 if (!dr->is_clear) s_wide_drawn++;
                 if (dr->wide_cam) s_wide_scene++;
-                if (dr->is_clear && dr->clear_mask == 1u && (dr->rt_off & DISP_RT_TAG) && fg_marker(dr)) {
+                if (dr->is_clear && dr->clear_mask == 1u && ((dr->rt_off & DISP_RT_TAG) || dr->hud_next) && fg_marker(dr)) {
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
                       s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
@@ -20050,6 +20380,24 @@ static const char s_fg_obj_ps[] =
     "    return float2(was.x - now.x, now.y - was.y) * 0.5;\n"
     "}\n";
 
+/* The same where any draw of the scene may be one: only where the scene's depth is this draw's, to a hundredth of the
+ * distance. A leaf's or a lock of hair's transparent corners stand before what is seen through them, which has the camera's
+ * motion or its own. */
+static const char s_fg_obj_ps_depth[] =
+    "struct PSInput {\n"
+    "    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n"
+    "    float4 fog : FOG;\n"
+    "    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n"
+    "    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n"
+    "};\n"
+    "Texture2D<float> depth : register(t0);\n"
+    "float2 main(PSInput i) : SV_Target {\n"
+    "    const float z = i.position.z, slope = fwidth(z);\n"
+    "    if (i.tc1.w <= 0.0 || abs(depth.Load(int3(i.position.xy, 0)) - z) > 0.01 * (1.0 - z) + 2.0 * slope) discard;\n"
+    "    float2 now = i.tc0.xy / i.tc0.w, was = i.tc1.xy / i.tc1.w;\n"
+    "    return float2(was.x - now.x, now.y - was.y) * 0.5;\n"
+    "}\n";
+
 static ID3D12PipelineState* fg_obj_pso(int vs_idx)
 {
     if (vs_idx < 0 || vs_idx >= s_d3d.vp_vs_n) return NULL;
@@ -20085,7 +20433,10 @@ static ID3D12PipelineState* fg_obj_pso(int vs_idx)
     }
     if (!s_fg.obj_ps) {
         ID3DBlob* err = NULL;
-        d3d_compile_cached(s_fg_obj_ps, sizeof s_fg_obj_ps - 1, "fg_obj_ps", "ps_5_0", &s_fg.obj_ps, &err);
+        if (s_view.objects)
+            d3d_compile_cached(s_fg_obj_ps_depth, sizeof s_fg_obj_ps_depth - 1, "fg_obj_ps", "ps_5_0", &s_fg.obj_ps, &err);
+        else
+            d3d_compile_cached(s_fg_obj_ps, sizeof s_fg_obj_ps - 1, "fg_obj_ps", "ps_5_0", &s_fg.obj_ps, &err);
         if (err) err->lpVtbl->Release(err);
     }
     if (!vs || !s_fg.obj_ps) {
@@ -20140,7 +20491,15 @@ static void fg_objects(void)
     ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     pp_barrier(s_fg.obj_rt, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    pp_barrier(s_fg.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_READ);
+    const D3D12_RESOURCE_STATES tested = s_view.objects ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                                        : D3D12_RESOURCE_STATE_DEPTH_READ;
+    pp_barrier(s_fg.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, tested);
+    if (s_view.objects) {
+        D3D12_GPU_DESCRIPTOR_HANDLE g;
+        s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &g);
+        g.ptr += (u64)FG_DEPTH_SRV * s_d3d.srv_inc;
+        cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, g);
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
     s_fg.obj_rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fg.obj_rtv, &rtv);
     s_fg.obj_dsv->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_fg.obj_dsv, &dsv);
@@ -20157,11 +20516,11 @@ static void fg_objects(void)
         ID3D12PipelineState* pso = dr->raw ? fg_obj_pso(dr->vs_idx) : NULL;
         if (!pso) continue;
         cl->lpVtbl->SetPipelineState(cl, pso);
-        cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0, cb + (u64)dr->cb_slot * VP_CB_STRIDE);
+        cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0, cb + (u64)(s_view.objects ? s_fg.obj_cb[i] : dr->cb_slot) * VP_CB_STRIDE);
         vp_draw_raw(dr, &s_rf.ib_bound, &s_rf.raw_bound);
         s_fg.obj_drawn = 1;
     }
-    pp_barrier(s_fg.depth, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    pp_barrier(s_fg.depth, tested, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     pp_barrier(s_fg.obj_rt, D3D12_RESOURCE_STATE_RENDER_TARGET, read);
     if (s_rf.cur_rt < 0) s_rf.cur_rt = 0;   /* rf_vp_end binds the display target again */
     s_rf.force_rebind = 1;
@@ -20981,6 +21340,16 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
         }
         /* The display's depth alone, after a scene: the HUD comes next (fg_marker). */
         if (flags == 1u && (rt & DISP_RT_TAG) && s_rec_scene_n >= WIDE_SCENE_MIN) s_rec_hud = 1;
+        /* The same on a picture of the title's own that it shows after, put together from a scene in samples. */
+        if (flags == 1u && s_view.model_reg >= 0 && !s_rec_hud && rt && rt_w == s_d3d.width && rt_h == s_d3d.height &&
+            s_rec_scene_n >= WIDE_SCENE_MIN) {
+            s_rec_hud = 1;
+            if (FG_INPUTS() && s_d3d.draw_count && s_d3d.draws[s_d3d.draw_count - 1].is_clear) {
+                D3D12DrawRecord* dr = &s_d3d.draws[s_d3d.draw_count - 1];
+                dr->hud_next = 1;
+                cam_from_places(dr->zeta_off);
+            }
+        }
         return;
     }
 

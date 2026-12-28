@@ -64,6 +64,13 @@ void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr);
  * test here and there. Looked for only in programs that read neither the camera register nor the flat one. Before init. */
 void rsx_d3d12_backend_camera_also(int reg);
 
+/* A title whose programs have the projection alone at the camera register, and at reg each piece's own matrix, to the camera
+ * and not to the world: FSR 3 needs what moved the camera from one frame to the next. The port gives each view (world to
+ * camera, row vectors) as the title works it out, id its camera's object, any thread; the backend takes the one this frame's
+ * scene was drawn with. Its scene may be held in samples, with a clear of depth alone on the picture before the HUD. */
+void rsx_d3d12_backend_camera_model(int reg);
+void rsx_d3d12_backend_camera_view(unsigned id, const float view[16]);
+
 /* A line of the game's own at the foot of the stats panel: fn writes it and returns its length, 0 for none. */
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
 

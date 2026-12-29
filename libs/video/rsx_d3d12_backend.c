@@ -943,6 +943,133 @@ static ID3D12Resource* s_screen_copy = NULL;
 static struct { ID3D12Resource* res; u32 x, y, w, h; } s_subvp[SUBVP_SLOTS];
 static int s_subvp_n = 0;
 
+/* ---------------------------------------------------------------------------
+ * Draw marks: which draw the GPU was at when the device was lost (Ascension-R issue #121).
+ *
+ * D3D12_DRAW_MARKS=1, or D3D12_DRED=1: the GPU writes the number of each guest draw into memory of the process's own,
+ * which outlives the device: into s_dm.at[0] as it gets to the draw, into s_dm.at[1] once the draw and all before it
+ * are done. The draws between the two were running. What each number was is kept in a ring, and device_lost_report
+ * says it. Two writes a draw: off otherwise.
+ * -----------------------------------------------------------------------*/
+#define DM_RING 16384u   /* more than a batch's draws */
+typedef struct { u32 id, op, vs, vs_idx, fp, cb, par, segs, count, rt, w, h, vw, vh; u64 frame; u8 raw, zonly; } DrawMark;
+static struct {
+    int                          init, on;
+    ID3D12GraphicsCommandList2*  cl2;
+    ID3D12Resource*              buf;
+    volatile u32*                at;
+    D3D12_GPU_VIRTUAL_ADDRESS    va;
+    u32                          id;
+    DrawMark*                    ring;
+} s_dm;
+
+static void dm_start(void)
+{
+    if (s_dm.init) return;
+    s_dm.init = 1;
+    const char* e = getenv("D3D12_DRAW_MARKS");
+    if (e && *e ? e[0] == '0' : !getenv("D3D12_DRED")) return;
+    if (FAILED(s_d3d.cmd_list->lpVtbl->QueryInterface(s_d3d.cmd_list, &IID_ID3D12GraphicsCommandList2, (void**)&s_dm.cl2))) return;
+    D3D12_RESOURCE_DESC bd = {0};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 65536; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const char* how = "memory of the process's own";
+    void* mem = VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ID3D12Device3* d3 = NULL;
+    ID3D12Heap* heap = NULL;
+    if (mem && SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device3, (void**)&d3)) && d3) {
+        if (SUCCEEDED(d3->lpVtbl->OpenExistingHeapFromAddress(d3, mem, &IID_ID3D12Heap, (void**)&heap)) && heap) {
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            if (SUCCEEDED(s_d3d.device->lpVtbl->CreatePlacedResource(s_d3d.device, heap, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                     NULL, &IID_ID3D12Resource, (void**)&s_dm.buf)))
+                s_dm.at = (volatile u32*)mem;
+            heap->lpVtbl->Release(heap);   /* the buffer keeps it */
+        }
+        d3->lpVtbl->Release(d3);
+    }
+    if (!s_dm.at) {   /* a readback buffer: whether it can still be read then is the driver's */
+        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+        how = "a readback buffer";
+        D3D12_HEAP_PROPERTIES hp = {0};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        void* p = NULL;
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+                       D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&s_dm.buf)) ||
+            FAILED(s_dm.buf->lpVtbl->Map(s_dm.buf, 0, NULL, &p)) || !p) return;
+        s_dm.at = (volatile u32*)p;
+        s_dm.at[0] = s_dm.at[1] = 0;
+    }
+    s_dm.ring = (DrawMark*)calloc(DM_RING, sizeof *s_dm.ring);
+    if (!s_dm.ring) return;
+    s_dm.va = s_dm.buf->lpVtbl->GetGPUVirtualAddress(s_dm.buf);
+    s_dm.on = 1;
+    fprintf(stderr, "[D3D12] draw marks on, in %s: a lost device's log names the draws the GPU was at%c", how, 10);
+}
+
+/* Before a draw is recorded: what it is. */
+static void dm_begin(const D3D12DrawRecord* dr, u32 op, int rt, int nc)
+{
+    if (!++s_dm.id) s_dm.id = 1;
+    DrawMark* m = &s_dm.ring[s_dm.id & (DM_RING - 1)];
+    m->id = s_dm.id; m->op = op; m->frame = s_d3d.frame_count;
+    m->vs_idx = (u32)dr->vs_idx;
+    m->vs = dr->vs_idx >= 0 && dr->vs_idx < VP_VS_CACHE ? s_d3d.vp_vs[dr->vs_idx].hash : 0;
+    m->fp = dr->fp_addr; m->cb = dr->cb_slot; m->par = s_d3d.vp_parity;
+    m->raw = dr->raw != 0; m->segs = dr->raw ? dr->seg_n : 1;
+    m->count = dr->indexed || dr->raw ? dr->index_count : dr->vertex_count;
+    if (dr->raw) {
+        m->count = 0;
+        for (u32 s = 0; s < dr->seg_n; s++) m->count += s_seg[dr->seg_first + s].count;
+    }
+    m->rt = dr->rt_off; m->zonly = nc != 0;
+    m->w = rt >= 0 ? s_d3d.off_rt[rt].w : dr->rt_w; m->h = rt >= 0 ? s_d3d.off_rt[rt].h : dr->rt_h;
+    m->vw = dr->vp_w; m->vh = dr->vp_h;
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = { s_dm.va, s_dm.id };
+    const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
+    s_dm.cl2->lpVtbl->WriteBufferImmediate(s_dm.cl2, 1, &p, &mode);
+}
+
+static void dm_end(void)
+{
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = { s_dm.va + 4, s_dm.id };
+    const D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    s_dm.cl2->lpVtbl->WriteBufferImmediate(s_dm.cl2, 1, &p, &mode);
+}
+
+/* The program has a loop, which ends at a constant (rsx_vp_set_loop_rounds). */
+static int dm_loops(const DrawMark* m)
+{
+    const char* hlsl = m->vs_idx < VP_VS_CACHE && s_d3d.vp_vs[m->vs_idx].hash == m->vs ? s_d3d.vp_vs[m->vs_idx].hlsl : NULL;
+    return hlsl && strstr(hlsl, "[loop]") != NULL;
+}
+
+static void dm_say_draw(const DrawMark* m)
+{
+    fprintf(stderr, "[draw-marks] draw %u, op %u of frame %llu: vertex program 0x%08X, pixel program at 0x%08X, %u indexes in "
+            "%u parts%s, target 0x%08X %ux%u%s, viewport %ux%u", m->id, m->op, (unsigned long long)m->frame, m->vs, m->fp,
+            m->count, m->segs, m->raw ? ", raw" : "", m->rt, m->w, m->h, m->zonly ? " depth only" : "", m->vw, m->vh);
+    if (dm_loops(m) && s_d3d.vp_cb_mapped) {   /* God of War: Ascension's: the ends of the lights' ranges, and the step */
+        const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped + ((u64)m->par * VP_CB_SLOTS + m->cb) * VP_CB_STRIDE);
+        fprintf(stderr, ", loops: c465-467 %g %g %g, c310-314 w %g %g %g %g %g", c[465 * 4], c[466 * 4], c[467 * 4],
+                c[310 * 4 + 3], c[311 * 4 + 3], c[312 * 4 + 3], c[313 * 4 + 3], c[314 * 4 + 3]);
+    }
+    fprintf(stderr, "%c", 10);
+}
+
+static void dm_say(void)
+{
+    if (!s_dm.on) return;
+    const u32 in = s_dm.at[0], out = s_dm.at[1], last = s_dm.id;
+    fprintf(stderr, "[draw-marks] recorded up to draw %u; the GPU began %u and finished %u%s%c", last, in, out,
+            in == out ? ": it was at none of them" : "", 10);
+    u32 said = 0;
+    for (u32 id = out + 1; (s32)(in - id) >= 0 && said < 16; id++, said++)
+        if (s_dm.ring[id & (DM_RING - 1)].id == id) dm_say_draw(&s_dm.ring[id & (DM_RING - 1)]);
+    if ((s32)(in - out) > 16) fprintf(stderr, "[draw-marks] and %u more%c", in - out - 16, 10);
+}
+
 /* Once, when a call finds the device gone: why, and with D3D12_DRED=1 what the GPU was
  * doing and the address it faulted on. */
 static void device_lost_report(const char* where)
@@ -952,6 +1079,7 @@ static void device_lost_report(const char* where)
     fprintf(stderr, "[D3D12] device lost, seen %s: reason 0x%08lX, frame %llu%c", where,
             (unsigned long)s_d3d.device->lpVtbl->GetDeviceRemovedReason(s_d3d.device),
             (unsigned long long)s_d3d.frame_count, 10);
+    dm_say();
     ID3D12DeviceRemovedExtendedData* dr = NULL;
     if (FAILED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12DeviceRemovedExtendedData, (void**)&dr)) || !dr) {
         fflush(stderr);
@@ -4684,6 +4812,7 @@ static int init_d3d12(u32 width, u32 height)
 
     /* Close the command list (it starts in recording state) */
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
+    dm_start();
 
     /* Create fence */
     hr = s_d3d.device->lpVtbl->CreateFence(
@@ -19521,6 +19650,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                       s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(
                           s_d3d.cmd_list, bn, brh, FALSE, &cur_dsv);
                   } }
+                if (s_dm.on) dm_begin(dr, d, cur_rt, dr->no_color);
                 if (dr->raw) {
                     vp_draw_raw(dr, &ib_bound, &raw_bound);
                 } else if (dr->indexed) {
@@ -19538,6 +19668,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                 } else
                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
+                if (s_dm.on) dm_end();
                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
                  * "records exist" and "draws were submitted" are different
                  * claims, and every blank-output investigation conflates them. */
@@ -20103,6 +20234,24 @@ skip_dump_consider: ;
     s_d3d.cmd_list->lpVtbl->Close(s_d3d.cmd_list);
     ID3D12CommandList* cmd_lists[] = {(ID3D12CommandList*)s_d3d.cmd_list};
     s_d3d.cmd_queue->lpVtbl->ExecuteCommandLists(s_d3d.cmd_queue, 1, cmd_lists);
+    /* D3D12_LOSE_DEVICE=<frame>: the device is given up with that frame's work on the GPU, to test what the log says. */
+    { static long long lose = -1;
+      if (lose < 0) { const char* e = getenv("D3D12_LOSE_DEVICE"); lose = e ? atoll(e) : 0; }
+      if (lose && (long long)s_d3d.frame_count >= lose) {
+          ID3D12Device5* d5 = NULL;
+          lose = 0;
+          if (SUCCEEDED(s_d3d.device->lpVtbl->QueryInterface(s_d3d.device, &IID_ID3D12Device5, (void**)&d5)) && d5) {
+              fprintf(stderr, "[D3D12] D3D12_LOSE_DEVICE: a test%c", 10);
+              const DWORD t0 = GetTickCount();   /* with draw marks, once the GPU is some way into the batch */
+              const u32 from = s_dm.on ? s_dm.at[0] : 0;
+              while (s_dm.on && s_dm.at[0] - from < 600u && GetTickCount() - t0 < 1000) YieldProcessor();
+              if (s_dm.on) fprintf(stderr, "[D3D12] D3D12_LOSE_DEVICE: at draw %u after %lu ms%c", s_dm.at[0], GetTickCount() - t0, 10);
+              for (u32 k = 0; s_dm.on && k < 4096; k++)   /* and one with a loop, for its constants */
+                  if (dm_loops(&s_dm.ring[(s_dm.id - k) & (DM_RING - 1)])) { dm_say_draw(&s_dm.ring[(s_dm.id - k) & (DM_RING - 1)]); break; }
+              d5->lpVtbl->RemoveDevice(d5);
+              d5->lpVtbl->Release(d5);
+          }
+      } }
 
     /* The resident part is full, of blocks nobody may draw any more among others: it starts over
      * once the batches that read it are done. It took a wait for the GPU here, 9-17 ms on a

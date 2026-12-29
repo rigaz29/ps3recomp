@@ -63,6 +63,11 @@ void rsx_vp_set_branch_base(u32 start_slot);
 void rsx_vp_set_branch_bits(u32 bits);
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes);
 
+/* The rounds a branching program's loop makes at most, 16384 by default. A title that knows its programs' own
+ * bound sets a lower one before the first is decompiled: with constants that are not theirs, a program that
+ * counts up to one of them then ends soon, instead of holding the GPU past the system's 2 s. */
+void rsx_vp_set_loop_rounds(u32 rounds);
+
 /* Bit N in vtex_mask declares NV40 2D vertex-texture unit N at t(16+N),
  * sampler sN, and turns TXL for that unit into SampleLevel(..., LOD 0).
  * Unmasked units retain the defined-zero fallback. */

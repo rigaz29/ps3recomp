@@ -142,6 +142,9 @@ void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 static u32 s_vp_branch_bits = 0;   /* SET_TRANSFORM_BRANCH_BITS, tested by BRB/CLB */
 void rsx_vp_set_branch_bits(u32 bits) { s_vp_branch_bits = bits; }
 
+static u32 s_vp_loop_rounds = 16384;
+void rsx_vp_set_loop_rounds(u32 rounds) { s_vp_loop_rounds = rounds ? rounds : 16384; }
+
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
@@ -675,9 +678,12 @@ static int rsx_vp_decompile_impl(
         "    int4 a0 = (int4)0; int4 a1 = (int4)0;\n"
         "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n");
 
-    if (has_flow)
-        emit(&o, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
-                 "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n");
+    if (has_flow) {
+        char loop[160];
+        snprintf(loop, sizeof loop, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
+                 "    [loop] for (int _it = 0; _it < %u && _pc >= 0; _it++) {\n", s_vp_loop_rounds);
+        emit(&o, loop);
+    }
     emit(&o, body);
     if (has_flow) emit(&o, "    }\n");
 

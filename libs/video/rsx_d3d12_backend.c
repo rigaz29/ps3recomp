@@ -3897,6 +3897,8 @@ static void d3d12_quit_asked(void)
 
 static int (*s_key_hook)(int vk);
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk)) { s_key_hook = fn; }
+static void (*s_char_hook)(unsigned c);
+void rsx_d3d12_backend_char_hook(void (*fn)(unsigned c)) { s_char_hook = fn; }
 
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -3948,24 +3950,28 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InterlockedExchange(&s_tex_drop, 1);
                 ov_toast("Textures uploaded again");
             }
-        } else if (wp == VK_ESCAPE && d3d12_esc_quits()) {
+        } else if (wp == VK_ESCAPE && !(lp & (1 << 30)) && d3d12_esc_quits()) {   /* not one still held that closed a menu */
             s_d3d.window_closed = 1;
             if (s_rt_mode <= 0) DestroyWindow(hwnd);   /* as WM_CLOSE */
         }
         return 0;
+    case WM_CHAR:
+        if (s_char_hook) s_char_hook((unsigned)wp);
+        return 0;
     }
-    return DefWindowProcA(hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static LRESULT CALLBACK d3d12_view_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_ERASEBKGND) return 1;   /* the swap chain covers it */
-    return DefWindowProcA(hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 static HWND create_window(u32 width, u32 height, const char* title)
 {
-    WNDCLASSEXA wc = {0};
+    /* A Unicode window, and its messages taken as such: a letter outside the system's code page is "?" in the other. */
+    WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = d3d12_wndproc;
@@ -3976,12 +3982,12 @@ static HWND create_window(u32 width, u32 height, const char* title)
     wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
     wc.hIconSm = (HICON)LoadImageA(wc.hInstance, MAKEINTRESOURCEA(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                    GetSystemMetrics(SM_CYSMICON), 0);
-    wc.lpszClassName = "ps3recomp_d3d12";
-    RegisterClassExA(&wc);
+    wc.lpszClassName = L"ps3recomp_d3d12";
+    RegisterClassExW(&wc);
     wc.lpfnWndProc = d3d12_view_wndproc;
     wc.hbrBackground = NULL;
-    wc.lpszClassName = "ps3recomp_d3d12_view";
-    RegisterClassExA(&wc);
+    wc.lpszClassName = L"ps3recomp_d3d12_view";
+    RegisterClassExW(&wc);
 
     /* Physical pixels. Without this, Windows scales the whole window by the
      * display's scale factor (125% on many laptops) after DXGI has already
@@ -4021,9 +4027,10 @@ static HWND create_window(u32 width, u32 height, const char* title)
 
     /* Keep the display awake (see rsx_null_backend.c). */
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    HWND hwnd = CreateWindowExA(
-        0, "ps3recomp_d3d12",
-        title ? title : "ps3recomp (D3D12)",
+    wchar_t name[256] = L"ps3recomp (D3D12)";
+    if (title) MultiByteToWideChar(CP_ACP, 0, title, -1, name, 255);
+    HWND hwnd = CreateWindowExW(
+        0, L"ps3recomp_d3d12", name,
         WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         wx, wy,
         wr.right - wr.left, wr.bottom - wr.top,
@@ -24072,11 +24079,11 @@ void rsx_d3d12_backend_shutdown(void)
 int rsx_d3d12_backend_pump_messages(void)
 {
     MSG msg;
-    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) return -1;
         rsx_sl_window_message(msg.message);   /* PCL's latency ping, a thread message */
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
     }
     return s_d3d.window_closed ? -1 : 0;
 }
@@ -24367,12 +24374,12 @@ static int s_rt_wm_quit;
 static void rt_pump(void)
 {
     MSG m;
-    if (s_rt_wm_quit) { PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE); return; }
-    while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {
+    if (s_rt_wm_quit) { PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE); return; }
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
         if (m.message == WM_QUIT) { PostQuitMessage((int)m.wParam); s_rt_wm_quit = 1; return; }
         rsx_sl_window_message(m.message);
         TranslateMessage(&m);
-        DispatchMessageA(&m);
+        DispatchMessageW(&m);
     }
 }
 static DWORD rt_wake_mask(void) { return s_rt_wm_quit ? QS_SENDMESSAGE : QS_ALLINPUT; }

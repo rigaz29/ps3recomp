@@ -77,6 +77,9 @@ u32 rsx_d3d12_backend_view_height(void);
 /* fn(vk) for each key pressed in the window, before the backend's own keys (F11, F12, Esc...): not 0, it is taken. On
  * the window's thread. */
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk));
+/* fn(c) for each UTF-16 unit typed into the window (WM_CHAR): what the keyboard's layout or its input method makes of
+ * the keys. On the window's thread. */
+void rsx_d3d12_backend_char_hook(void (*fn)(unsigned c));
 
 /* These settings are read again and take effect with the next frames: display.show_fps, shader_hint and vsync;
  * graphics.deband, cas, vibrance, contrast, sharpening, scaling (between bilinear, sharp and fsr1), antialiasing and

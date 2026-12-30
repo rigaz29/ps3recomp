@@ -1,4 +1,4 @@
-/* PS3_MODS_DIRS and PS3_MODS_ROOT (runtime/syscalls/vfs_mods.h): which guest paths the mod folders answer. */
+/* PS3_MODS_DIRS, PS3_MODS_ROOT and PS3_VFS_REDIRECT (runtime/syscalls/vfs_mods.h): which guest paths they answer. */
 #include "vfs_mods.h"
 
 #include <stdio.h>
@@ -57,6 +57,7 @@ int main(int argc, char** argv)
     set("PS3_MODS_ROOT", "vfs_mods_root");
     /* Two folders for USRDIR, the first one first: a trailing slash and a backslash are taken too. */
     set("PS3_MODS_DIRS", "vfs_mods_a/|vfs_mods_b||");
+    set("PS3_VFS_REDIRECT", "|bad|/dev_hdd0/game/T-DATA/USRDIR/DCDS=C:/own=1/dcds|/dev_hdd0/x=y");
     if (untitled) {
         set("PS3_TITLE", "");
         /* Any title's folder, as titles are named, but not a game data folder nor another name. */
@@ -106,6 +107,15 @@ int main(int argc, char** argv)
     CHECK(ps3_vfs_mod_path("/dev_hdd0/game/T/USRDIR/PATCHES", small, sizeof small) == 0);
     CHECK(strcmp(small, "unchanged") == 0);
     CHECK(ps3_vfs_mod_path("/dev_hdd0/game/T/USRDIR/ROOTONLY", small, sizeof small) == 0);
+    CHECK(strcmp(small, "unchanged") == 0);
+    /* PS3_VFS_REDIRECT: the folder and all in it, there or not, whatever the case; and nothing beside it. */
+    CHECK(strcmp(look("/dev_hdd0/game/T-DATA/USRDIR/DCDS"), "C:/own=1/dcds") == 0);
+    CHECK(strcmp(look("/dev_hdd0/game/T-DATA/USRDIR/dcds/patch-MP/DC/A.DCB"), "C:/own=1/dcds/patch-MP/DC/A.DCB") == 0);
+    CHECK(strcmp(look("/dev_hdd0/x/a"), "y/a") == 0);
+    CHECK(strcmp(look("/dev_hdd0/game/T-DATA/USRDIR/DCDS2/A.DCB"), "-") == 0);
+    CHECK(strcmp(look("/dev_hdd0/game/T-DATA/USRDIR/MOTD/A.TXT"), "-") == 0);
+    CHECK(strcmp(look("/dev_hdd0/game/T-DATA/USRDIR/DCDS/../A"), "-") == 0);
+    CHECK(ps3_vfs_mod_path("/dev_hdd0/game/T-DATA/USRDIR/DCDS/A.DCB", small, sizeof small) == 0);
     CHECK(strcmp(small, "unchanged") == 0);
 
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) remove(files[i]);

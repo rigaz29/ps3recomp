@@ -20,6 +20,11 @@
  * where the guest has none. Folders are not merged: a listing shows the
  * guest's folder alone. Unset or empty, nothing changes.
  *
+ * PS3_VFS_REDIRECT, '|' between them, names <guest folder>=<host folder>: the
+ * guest's folder, whatever the case, and all in it are that host folder, for
+ * writing as well. For a title that should not see what is in a folder of its
+ * own. It comes before the mod folders.
+ *
  * All three path translators (sys_fs, cellFs, ppu_fs) ask it first. It is
  * header-only, so each carries its own copy (its own list of the folders'
  * files) and the test fixtures that link one translator without the others
@@ -234,8 +239,39 @@ static inline int ps3_vfs_mod_dirs_path(const char* guest, char* out, size_t cap
     return 0;
 }
 
-/* 1, with the host path in out, when a mod folder holds a file for this guest
- * path; 0 to translate it as usual (out untouched). */
+/* 1, with the host path in out, when PS3_VFS_REDIRECT names the guest path or a
+ * folder above it. */
+static inline int ps3_vfs_redirect_path(const char* guest, char* out, size_t cap)
+{
+    static const char* list = NULL;
+    static int init = 0;
+    if (!init) {
+        list = getenv("PS3_VFS_REDIRECT");
+        init = 1;
+    }
+    for (const char* p = list; p && *p;) {
+        const char* e = strchr(p, '|');
+        const size_t all = e ? (size_t)(e - p) : strlen(p);
+        const char* host = (const char*)memchr(p, '=', all);
+        const size_t n = host ? (size_t)(host - p) : 0;
+        size_t i = 0;
+        while (i < n && guest[i] && ps3_vfs_mod_lower(guest[i]) == ps3_vfs_mod_lower(p[i])) i++;
+        if (n && i == n && (!guest[n] || guest[n] == '/')) {
+            const size_t h = all - n - 1, r = strlen(guest + n);
+            if (h + r < cap) {
+                memcpy(out, host + 1, h);
+                memcpy(out + h, guest + n, r + 1);
+                return 1;
+            }
+        }
+        p += all;
+        if (*p == '|') p++;
+    }
+    return 0;
+}
+
+/* 1, with the host path in out, when PS3_VFS_REDIRECT or a mod folder's file
+ * stands for this guest path; 0 to translate it as usual (out untouched). */
 static inline int ps3_vfs_mod_path(const char* guest, char* out, size_t cap)
 {
     static const char* root = NULL;
@@ -248,6 +284,7 @@ static inline int ps3_vfs_mod_path(const char* guest, char* out, size_t cap)
     /* "..": a guest path never needs it, and it must not reach outside the folder. */
     if (!guest || guest[0] != '/' || strstr(guest, ".."))
         return 0;
+    if (ps3_vfs_redirect_path(guest, out, cap)) return 1;
     int got = ps3_vfs_mod_dirs_path(guest, out, cap);
     if (!got && root) {
         char p[1024];

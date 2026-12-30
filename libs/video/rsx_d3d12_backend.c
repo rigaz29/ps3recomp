@@ -6413,7 +6413,7 @@ static const u32* s_ovs_front;          /* the last finished image, OVS_W wide *
 static int s_ovs_fw, s_ovs_fh;          /* its size */
 static int s_ovs_fo;                    /* how far in from its edges the panel's box is (its glow around it) */
 static volatile LONG s_ovs_font;        /* the size of text the presenting thread wants */
-static volatile LONG s_ovn_k;           /* the neon panel's scale x 1000 the presenting thread wants */
+static volatile LONG s_ovn_p;           /* the neon panel's font pixel the presenting thread wants */
 #define OVS_ROWS 6
 #define OVS_LINES 5
 
@@ -6714,11 +6714,12 @@ static void ov_render_panel(u32 font_px)
  * The neon panel (display.show_fps = overlay), top right: the rows of the first stats panel
  * (2026-11-03) -- the frame rate, the frame time, and the loads of the CPU, the GPU and the guest's
  * processors (PPU, SPU, RSX), each load with a meter -- and the last frames' times as bars, in an
- * 8-bit look: a pixel font of its own, a border notched at the corners and scan lines, no glow.
- * Top right, where the game's HUD is not. Laid out as designed for a 720-line window and scaled
- * by k = the window's height / 720, each font pixel a whole number of pixels so it stays crisp;
- * k stops where the panel fills OVS_W. Painted by the panel's thread like the stats panel: the
- * box, its border and its labels once a scale, the readings each time.
+ * 8-bit look: a pixel font of its own and a thin border notched at the corners. Small and see-through: the
+ * game goes on behind it, and what is written has a shadow for a bright picture. Two columns, five rows: the frame
+ * rate, the frame time and the bars; the loads. Top right, where the game's HUD is not, or lower
+ * (rsx_d3d12_backend_overlay_low) while a menu of the game has something there. Everything is counted in font pixels,
+ * whole pixels of the window (ovn_px_for), so it stays crisp; over OVN_P_MAX the image is drawn magnified. Painted by
+ * the panel's thread like the stats panel: the box, its border and its labels once a size, the readings each time.
  * -----------------------------------------------------------------------*/
 #define OVN_CYAN   0x3CF0FFu   /* the border, the CPU, a good frame rate and a good frame */
 #define OVN_PINK   0xFF4FD8u   /* the RSX */
@@ -6729,8 +6730,18 @@ static void ov_render_panel(u32 font_px)
 #define OVN_VIOLET 0xB46BFFu   /* the SPU */
 #define OVN_TEXT   0xE9ECFFu
 #define OVN_DIM    0xA9B0D6u
-#define OVN_BOX_W  226.0f      /* the box at 720 lines, about (its rows size it): how far k may go */
-#define OVN_EDGE   4.0f        /* the border, outside the box */
+/* In font pixels: the border, the box's edge to what is in it, a row, the columns and the space between them */
+#define OVN_PAD    6
+#define OVN_ROW    10
+#define OVN_LEFT   71          /* "FPS 120.0" */
+#define OVN_GAP    9
+#define OVN_RIGHT  91          /* a label, its meter, "100%" */
+#define OVN_W      (OVN_PAD + OVN_LEFT + OVN_GAP + OVN_RIGHT + OVN_PAD)
+#define OVN_H      (OVN_PAD + 5 * OVN_ROW - 3 + OVN_PAD)
+#define OVN_P_MAX  3           /* (OVN_W + 2) * 3 is within OVS_W */
+#define OVN_X      28          /* where it is, in lines of 720: from the right, */
+#define OVN_Y      24          /* from the top, */
+#define OVN_Y_LOW  274         /* and from the top when it is lower */
 
 /* The font, 7 x 7 in an 8 x 8 cell, only what the panel writes. A row a byte, bit 6 the left column. */
 static const struct { char c; unsigned char row[7]; } k_ovn_font[] = {
@@ -6749,18 +6760,17 @@ static const struct { char c; unsigned char row[7]; } k_ovn_font[] = {
     { 'X', { 0x63, 0x63, 0x36, 0x1C, 0x36, 0x63, 0x63 } }, { '%', { 0x63, 0x66, 0x0C, 0x18, 0x30, 0x33, 0x63 } },
 };
 
-/* The scale for a window this many lines tall. */
-static float ovn_k_for(u32 lines)
+/* A font pixel in a window this many lines tall, in the window's own pixels; and how often one of the image's is drawn. */
+static int ovn_px_for(u32 lines, int* mag)
 {
-    const float kmax = (float)OVS_W / (OVN_BOX_W + 2.0f * OVN_EDGE);
-    float k = (float)lines / 720.0f;
-    if (k > kmax) k = kmax;
-    if (k < 0.6f) k = 0.6f;
-    return k;
+    int p = (int)((float)lines / 720.0f * 1.4f + 0.5f);
+    if (p < 1) p = 1;
+    *mag = (p + OVN_P_MAX - 1) / OVN_P_MAX;
+    return p / *mag;
 }
 
-static int ovn_px(float v, float k) { return (int)lroundf(v * k); }
-static int ovn_px1(float v, float k) { const int r = ovn_px(v, k); return r < 1 ? 1 : r; }
+static volatile LONG s_ovn_low;
+void rsx_d3d12_backend_overlay_low(int on) { InterlockedExchange(&s_ovn_low, on != 0); }
 
 /* How wide s is in font pixels of p. */
 static int ovn_width(const char* s, int p) { const int n = (int)strlen(s); return n ? (n * 8 - 1) * p : 0; }
@@ -6792,8 +6802,7 @@ static void ovn_fill(const OvnCanvas* cv, int x0, int y0, int x1, int y1, u32 rg
         }
 }
 
-/* s with its top left at x, y, each font pixel p x p. */
-static void ovn_text(const OvnCanvas* cv, int x, int y, int p, const char* s, u32 rgb)
+static void ovn_glyphs(const OvnCanvas* cv, int x, int y, int p, const char* s, u32 rgb, float t)
 {
     for (; *s; s++, x += 8 * p) {
         const unsigned char* row = NULL;
@@ -6803,18 +6812,26 @@ static void ovn_text(const OvnCanvas* cv, int x, int y, int p, const char* s, u3
         for (int r = 0; r < 7; r++)
             for (int c = 0; c < 7; c++)
                 if (row[r] & (0x40 >> c))
-                    ovn_fill(cv, x + c * p, y + r * p, x + (c + 1) * p, y + (r + 1) * p, rgb, 1.0f);
+                    ovn_fill(cv, x + c * p, y + r * p, x + (c + 1) * p, y + (r + 1) * p, rgb, t);
     }
 }
 
-static void ov_render_neon(float k)
+/* s with its top left at x, y, each font pixel p x p, over its shadow. */
+static void ovn_text(const OvnCanvas* cv, int x, int y, int p, const char* s, u32 rgb)
+{
+    ovn_glyphs(cv, x + p, y + p, p, s, 0, 0.7f);
+    ovn_glyphs(cv, x, y, p, s, rgb, 1.0f);
+}
+
+static void ov_render_neon(int p)
 {
     static const char* const lab[7] = { "FPS", "MS", "CPU", "GPU", "PPU", "SPU", "RSX" };
     static const u32 col[7] = { OVN_GREEN, OVN_AMBER, OVN_CYAN, OVN_HOT, OVN_BLUE, OVN_VIOLET, OVN_PINK };
     static u32 *base, *pair[2];          /* the panel without its readings; the images */
-    static int back, W, H, o, bw, bh, sl;
-    static int cx0, cx1, p, rh, y0, mx, segw, segg, segh, gy1, bar_h;
-    static float base_k;
+    static int back, base_p;
+    const int o = p, bw = OVN_W * p, bh = OVN_H * p, W = bw + 2 * o, H = bh + 2 * o;
+    const int lx = o + OVN_PAD * p, rx = lx + (OVN_LEFT + OVN_GAP) * p, y0 = o + OVN_PAD * p, row = OVN_ROW * p;
+    const int mx = rx + 27 * p, gy1 = y0 + 5 * row - 3 * p, bar_h = 25 * p;   /* the meters' left; the bars' foot */
     if (!base) {
         base = (u32*)malloc((size_t)OVS_W * OVS_H * 4);
         pair[0] = (u32*)malloc((size_t)OVS_W * OVS_H * 4);
@@ -6825,46 +6842,20 @@ static void ov_render_neon(float k)
             return;
         }
     }
-    if (k != base_k) {
-        /* the layout, from the design at 720 lines: rows of labels, meters and values, then the bars */
-        const int b = ovn_px1(OVN_EDGE, k), pad = ovn_px(12.0f, k), gap = ovn_px(9.0f, k);
-        const int p_sm = ovn_px1(1.34f, k);
-        o = b;
-        p = ovn_px1(2.0f, k);
-        rh = ovn_px(20.0f, k);
-        segw = ovn_px1(4.5f, k); segg = ovn_px1(1.5f, k); segh = ovn_px1(10.0f, k);
-        const int labw = ovn_width("RSX", p), valw = ovn_width("100%", p), meterw = 10 * (segw + segg) - segg;
-        bw = pad + labw + gap + meterw + gap + valw + pad;
-        cx0 = o + pad;
-        cx1 = o + bw - pad;
-        mx = cx0 + labw + gap;
-        y0 = o + pad;
-        bar_h = ovn_px1(32.0f, k);
-        gy1 = y0 + 7 * rh + ovn_px(7.0f, k) + bar_h;              /* the bars' foot */
-        const int y_foot = gy1 + ovn_px(6.0f, k);
-        bh = y_foot + 7 * p_sm + pad - o;
-        W = o + bw + o;
-        H = o + bh + o;
-        if (W > OVS_W) W = OVS_W;
-        if (H > OVS_H) H = OVS_H;
-        sl = ovn_px1(1.0f, k);
-        /* the box: dark glass at 80% */
-        const u32 glass = (u32)(11.0f * 0.8f + 0.5f) | (u32)(13.0f * 0.8f + 0.5f) << 8 | (u32)(26.0f * 0.8f + 0.5f) << 16 |
-                          (u32)(0.8f * 255.0f + 0.5f) << 24;
-        for (int y = 0; y < H; y++)
-            for (int x = 0; x < W; x++)
-                base[(size_t)y * OVS_W + x] = x >= o && x < o + bw && y >= o && y < o + bh ? glass : 0;
+    if (p != base_p) {
+        /* the box: dark glass, half of the picture through it */
+        for (int y = 0; y < H; y++) memset(base + (size_t)y * OVS_W, 0, (size_t)W * 4);
         const OvnCanvas cv = { base, W, H };
+        ovn_fill(&cv, o, o, o + bw, o + bh, 0x0B0D1Au, 0.5f);
         /* the border, its corners left out */
-        ovn_fill(&cv, o, o - b, o + bw, o, OVN_CYAN, 1.0f);
-        ovn_fill(&cv, o, o + bh, o + bw, o + bh + b, OVN_CYAN, 1.0f);
-        ovn_fill(&cv, o - b, o, o, o + bh, OVN_CYAN, 1.0f);
-        ovn_fill(&cv, o + bw, o, o + bw + b, o + bh, OVN_CYAN, 1.0f);
-        /* what does not change: the labels, the bars' floor, the graph's name */
-        for (int r = 0; r < 7; r++) ovn_text(&cv, cx0, y0 + r * rh + (rh - 7 * p) / 2, p, lab[r], col[r]);
-        ovn_fill(&cv, cx0, gy1, cx1, gy1 + sl, OVN_DIM, 0.35f);
-        ovn_text(&cv, cx0, y_foot, p_sm, "FRAME TIME", OVN_DIM);
-        base_k = k;
+        ovn_fill(&cv, o, 0, o + bw, o, OVN_CYAN, 0.55f);
+        ovn_fill(&cv, o, o + bh, o + bw, H, OVN_CYAN, 0.55f);
+        ovn_fill(&cv, 0, o, o, o + bh, OVN_CYAN, 0.55f);
+        ovn_fill(&cv, o + bw, o, W, o + bh, OVN_CYAN, 0.55f);
+        /* what does not change: the labels, the bars' floor */
+        for (int r = 0; r < 7; r++) ovn_text(&cv, r < 2 ? lx : rx, y0 + (r < 2 ? r : r - 2) * row, p, lab[r], col[r]);
+        ovn_fill(&cv, lx, gy1, lx + OVN_LEFT * p, gy1 + p, OVN_DIM, 0.35f);
+        base_p = p;
     }
 
     /* the readings, over the panel */
@@ -6891,19 +6882,19 @@ static void ov_render_neon(float k)
     }
     for (int r = 0; r < 7; r++) {
         const u32 vc = r ? OVN_TEXT : fps <= 0.0 ? OVN_DIM : fps >= 28.5 ? OVN_CYAN : fps >= 19.5 ? OVN_AMBER : OVN_HOT;
-        ovn_text(&cv, cx1 - ovn_width(val[r], p), y0 + r * rh + (rh - 7 * p) / 2, p, val[r], vc);
+        const int y = y0 + (r < 2 ? r : r - 2) * row, x1 = r < 2 ? lx + OVN_LEFT * p : rx + OVN_RIGHT * p;
+        ovn_text(&cv, x1 - ovn_width(val[r], p), y, p, val[r], vc);
         if (load[r] < 0) continue;
-        /* the load's meter: ten segments, lit in the label's colour, the rest at 30% of it */
-        const int lit = (load[r] * 10 + 50) / 100, sy = y0 + r * rh + (rh - segh) / 2;
+        /* the load's meter: ten segments, lit in the label's colour, the rest at a quarter of it */
+        const int lit = (load[r] * 10 + 50) / 100;
         for (int s = 0; s < 10; s++)
-            ovn_fill(&cv, mx + s * (segw + segg), sy, mx + s * (segw + segg) + segw, sy + segh, col[r],
-                     s < lit ? 1.0f : 0.30f);
+            ovn_fill(&cv, mx + s * 3 * p, y + p, mx + (s * 3 + 2) * p, y + 6 * p, col[r], s < lit ? 1.0f : 0.25f);
     }
     /* the bars: the last frames two a bar, the slower of each pair, newest on the right, against
      * the median of them all -- 1.25 times it slow, 1.8 times a hitch. At 1.15 a third of the bars
      * of a 60-frame movie were slow: presents a vblank apart and two apart, as it always paces. */
     {
-        const int bgap = ovn_px1(0.67f, k), nb = OVS_HIST / 2;   /* the 96 frames, over the box's width */
+        const int bgap = p / 2, nb = OVS_HIST / 2;   /* the 96 frames, over the left column's width */
         float v[OVS_HIST / 2], sorted[OVS_HIST];
         int ns = 0;
         for (int j = 0; j < nb; j++) {
@@ -6924,21 +6915,10 @@ static void ov_render_neon(float k)
             if (v[j] <= 0.0f) continue;
             const float m = v[j] / med;
             int h = (int)lroundf((m / 2.6f < 1.0f ? m / 2.6f : 1.0f) * (float)bar_h);
-            if (h < ovn_px1(3.0f, k)) h = ovn_px1(3.0f, k);
+            if (h < 2 * p) h = 2 * p;
             const u32 c = m <= 1.25f ? OVN_CYAN : m <= 1.8f ? OVN_AMBER : OVN_HOT;
-            const int x = cx0 + (cx1 - cx0) * j / nb, xn = cx0 + (cx1 - cx0) * (j + 1) / nb;
+            const int x = lx + OVN_LEFT * p * j / nb, xn = lx + OVN_LEFT * p * (j + 1) / nb;
             ovn_fill(&cv, x, gy1 - h, xn - bgap > x ? xn - bgap : x + 1, gy1, c, 1.0f);
-        }
-    }
-    /* the scan lines: every third line of the box at 72%, what is drawn on it too */
-    for (int y = o; y < o + bh && y < H; y++) {
-        if ((y - o) % (3 * sl) < 2 * sl) continue;
-        for (int x = o; x < o + bw && x < W; x++) {
-            u32* const q = img + (size_t)y * OVS_W + x;
-            const u32 p0 = *q;
-            u32 out = p0 & 0xFF000000u;
-            for (int ch = 0; ch < 3; ch++) out |= (u32)((float)((p0 >> (8 * ch)) & 0xFF) * 0.72f + 0.5f) << (8 * ch);
-            *q = out;
         }
     }
     EnterCriticalSection(&s_ovs_lock);
@@ -6975,8 +6955,8 @@ static DWORD WINAPI ovs_painter(LPVOID arg)
             const LONG font = InterlockedCompareExchange(&s_ovs_font, 0, 0);
             if (font) ov_render_panel((u32)font);
         } else {
-            const LONG k = InterlockedCompareExchange(&s_ovn_k, 0, 0);
-            if (k) ov_render_neon((float)k / 1000.0f);
+            const LONG p = InterlockedCompareExchange(&s_ovn_p, 0, 0);
+            if (p) ov_render_neon((int)p);
         }
     }
 }
@@ -7531,10 +7511,11 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     u32 pfont = s_d3d.bb_h / 60;
     if (pfont < 12) pfont = 12;
     if (pfont > 28) pfont = 28;
-    const float nk = ovn_k_for(s_d3d.bb_h);   /* the neon panel's scale */
+    int nmag;                                 /* the neon panel: a font pixel, and how often it is magnified */
+    const int np = ovn_px_for(s_d3d.bb_h, &nmag);
     if (panel) {
         InterlockedExchange(&s_ovs_font, (LONG)pfont);
-        InterlockedExchange(&s_ovn_k, (LONG)lroundf(nk * 1000.0f));
+        InterlockedExchange(&s_ovn_p, (LONG)np);
     }
     static char shown[2][64];
     static u32 shown_px, w[2], pw, ph, po;
@@ -7659,15 +7640,16 @@ static void ov_draw(u32 fi, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     }
     if (panel && pw && ph) {
         /* the panel in the top right corner, a texel to a pixel: the stats panel pfont in, the neon
-         * one's box 44 x 40 in at 720 lines (its border just outside it) */
-        float x = bw - (float)pfont - (float)pw, y = (float)pfont;
+         * one OVN_X and OVN_Y at 720 lines, magnified by a whole number in a tall window */
+        float x = bw - (float)pfont - (float)pw, y = (float)pfont, m = 1.0f;
         if (!ovs_stats_on()) {
-            x = bw - (float)ovn_px(44.0f, nk) - (float)(pw - po);
-            y = (float)ovn_px(40.0f, nk) - (float)po;
+            m = (float)nmag;
+            x = bw - floorf(OVN_X * bh / 720.0f) - (float)pw * m;
+            y = floorf((InterlockedCompareExchange(&s_ovn_low, 0, 0) ? OVN_Y_LOW : OVN_Y) * bh / 720.0f);
         }
         const float c[16] = {
             x / bw * 2.0f - 1.0f, 1.0f - y / bh * 2.0f,
-            (x + (float)pw) / bw * 2.0f - 1.0f, 1.0f - (y + (float)ph) / bh * 2.0f,
+            (x + (float)pw * m) / bw * 2.0f - 1.0f, 1.0f - (y + (float)ph * m) / bh * 2.0f,
             0.0f, (float)OV_ROWS_H / (float)OV_H, (float)pw / (float)OV_W, (float)(OV_ROWS_H + ph) / (float)OV_H };
         cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 16, c, 0);
         cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);

@@ -61,6 +61,8 @@ void rsx_d3d12_backend_camera_register(int reg, int prev_reg, int prev_attr);
 
 /* A line of the game's own at the foot of the stats panel: fn writes it and returns its length, 0 for none. */
 void rsx_d3d12_backend_overlay_line(int (*fn)(char* out, int max));
+/* The frame rate panel lower down (display.show_fps = overlay), while the game has something of its own top right. */
+void rsx_d3d12_backend_overlay_low(int on);
 
 /* A message at the top left for two seconds, as F11 and F12 give; any thread. msg stays the caller's (a literal). */
 void rsx_d3d12_backend_toast(const char* msg);

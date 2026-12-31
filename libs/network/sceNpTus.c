@@ -17,6 +17,9 @@
 #include <time.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #define TUS_MKDIR(p) _mkdir(p)
 #else
 #include <sys/stat.h>
@@ -381,6 +384,23 @@ s32 sceNpTusWaitAsync(s32 transId, u32 result)
     return sceNpTusPollAsync(transId, result);
 }
 
+/* The slot's new file in the place of the old one, once all of it is on the disk: a stop halfway leaves the old one. */
+static int tus_close(FILE* f, const char* part, const char* path, int ok)
+{
+    ok = fflush(f) == 0 && ok;
+#ifdef _WIN32
+    ok = _commit(_fileno(f)) == 0 && ok;
+#endif
+    ok = fclose(f) == 0 && ok;
+#ifdef _WIN32
+    ok = ok && MoveFileExA(part, path, MOVEFILE_REPLACE_EXISTING);
+#else
+    ok = ok && rename(part, path) == 0;
+#endif
+    if (!ok) remove(part);
+    return ok;
+}
+
 static s32 tus_get(s32 transId, u32 targetNpId, s32 slotId, u32 dataStatus, u32 dataStatusSize, u32 data, u32 recvSize)
 {
     if (!tus_trans_ok(transId)) return (s32)TUS_ERROR_INVALID_ID;
@@ -446,14 +466,16 @@ static s32 tus_set(s32 transId, u32 targetNpId, s32 slotId, u32 totalSize, u32 s
     for (int i = 0; i < 8; i++) head[8 + TUS_INFO_MAX + i] = (u8)(now >> (56 - 8 * i));
     u8* z = head + 8 + TUS_INFO_MAX + 8;
     z[0] = (u8)(sendSize >> 24); z[1] = (u8)(sendSize >> 16); z[2] = (u8)(sendSize >> 8); z[3] = (u8)sendSize;
-    FILE* f = fopen(path, "wb");
+    char part[1108];
+    snprintf(part, sizeof(part), "%s.new", path);
+    FILE* f = fopen(part, "wb");
     if (!f) {
         printf("[sceNpTus] SetData(slot %d): cannot write %s\n", slotId, path);
         return (s32)SCE_NP_TUS_ERROR_OUT_OF_MEMORY;
     }
     int ok = fwrite(head, 1, sizeof(head), f) == sizeof(head);
     if (sendSize) ok = ok && fwrite(vm_ptr8(data), 1, sendSize, f) == sendSize;
-    ok = (fclose(f) == 0) && ok;
+    ok = tus_close(f, part, path, ok);
     printf("[sceNpTus] SetData(slot %d of %.16s, %u bytes) -> %s\n", slotId, (const char*)vm_ptr8(targetNpId), sendSize,
            ok ? "kept" : "write failed");
     return ok ? CELL_OK : (s32)SCE_NP_TUS_ERROR_OUT_OF_MEMORY;

@@ -570,6 +570,14 @@ int ps3_pad_key_of(const char* line)
     return vk;
 }
 
+/* See cellPad.h. 1 held back, 2 no longer, but until no key of the map is down. */
+static volatile LONG s_kb_hold;
+void ps3_pad_hold_keyboard(int on)
+{
+    if (on) InterlockedExchange(&s_kb_hold, 1);
+    else InterlockedCompareExchange(&s_kb_hold, 2, 1);
+}
+
 static void pad_poll_keyboard(void)
 {
     if (!s_kb_loaded) { s_kb_loaded = 1; kb_load_map(); }
@@ -589,6 +597,10 @@ static void pad_poll_keyboard(void)
                 else ax |= 1u << (a - KB_BTN);
                 break;
             }
+
+    const LONG hold = s_kb_hold;
+    if (hold == 2 && !btns && !ax) InterlockedCompareExchange(&s_kb_hold, 0, 2);
+    if (hold) return;
 
     /* A direction held both ways is centred. */
 #define KB_STICK(neg, pos) (u8)(((ax >> (neg)) & 1) == ((ax >> (pos)) & 1) ? 128 : ((ax >> (neg)) & 1) ? 0 : 255)

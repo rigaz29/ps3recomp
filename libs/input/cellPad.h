@@ -230,6 +230,10 @@ void ps3_pad_settings_changed(void);
 typedef int (*ps3_pad_filter_fn)(const u16* button);
 void ps3_pad_set_filter(ps3_pad_filter_fn fn);
 
+/* The keyboard is no pad for a while (Windows): a port that writes with it at times. The controllers go on. After it, a
+ * key still down is not the title's either: it begins again once every key of the map is up. Any thread. */
+void ps3_pad_hold_keyboard(int on);
+
 /* The virtual-key code of the first key [keyboard] has for one of its lines
  * ("cross", "l1", "lstick_up"...), 0 for none (Windows). */
 int ps3_pad_key_of(const char* line);

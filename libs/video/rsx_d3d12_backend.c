@@ -5543,9 +5543,9 @@ static void pp_tmp_create(void)
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, s_d3d.pp_tmp, NULL, h);
 }
 
-/* graphics.vibrance and graphics.contrast = off | low | medium | high | max (issue #26): a grade at the end of the
- * presentation pass, on the scaled picture, before the port's overlay. The game's HUD and menus are in the picture
- * and go through it too. Both are put in the shaders as constants, which are built again when they change (pp_again):
+/* graphics.vibrance and graphics.contrast = off | low | medium | high | max (issue #26), and brightness: a grade
+ * at the end of the presentation pass, on the scaled picture, before the port's overlay. The game's HUD and menus are in the picture
+ * and go through it too. They are put in the shaders as constants, which are built again when they change (pp_again):
  *   contrast  an S-curve on the luminance through P (by K), the colour scaled with it: the tones above P lighter,
  *             those just below it a little darker, deep shadows as they were, black and white kept. Its middle was
  *             0.5 (a plain smoothstep) up to 0.3.1: in this game most of a frame is far below that, so Max halved
@@ -5553,11 +5553,14 @@ static void pp_tmp_create(void)
  *             with the shadows left alone the frame keeps its brightness and its lit half gains the contrast;
  *   vibrance  the colour away from its luminance by 1 + V * (1 - its saturation): dull colours most, strong ones
  *             (and skin, already saturated) little.
+ *   gamma     last, graphics.brightness in percent (50 to 200, 100 off): each channel to the power 100 / it, as a
+ *             display's gamma does. Dark and middle tones move, black and white stay, nothing is cut off.
  * Bilinear, sharp bilinear and FSR 1 run it in their last pixel shader. AMD FSR runs it on the upscaler's output in
  * place, a compute pass, before the HUD goes on: frame generation's picture without the HUD is that output, so the
  * two stay alike. Off, the shaders are the same as before. */
 static struct {
     float v, k;                    /* V and K above; 0 off */
+    float g;                       /* the brightness, 1 off */
     char prefix[2048];             /* the defines and grade(), put before each shader that ends the pass */
     ID3D12RootSignature* root;     /* the compute pass for FSR's output: one UAV */
     ID3D12PipelineState* pso;
@@ -5577,6 +5580,9 @@ static const char k_grade_fn[] =
     "  l = dot(c, lw);\n"
     "  const float s = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));\n"
     "  c = saturate(lerp(l.xxx, c, 1.0 + GRADE_V * (1.0 - saturate(s))));\n"
+    "#if GRADE_GAMMA\n"
+    "  c = pow(c, 1.0 / GRADE_G);\n"
+    "#endif\n"
     "#endif\n"
     "  return c; }\n";
 
@@ -5590,17 +5596,31 @@ static float grade_level(const char* key, const float lv[5])
     return 0.0f;
 }
 
+static float grade_brightness(void)
+{
+    const char* v = ps3_settings_str("graphics", "brightness", NULL, "100");
+    const double p = atof(v);
+    if (p >= 50.0 && p <= 200.0) return (float)(p / 100.0);
+    printf("[D3D12] graphics.brightness = %s is not a number from 50 to 200; 100%c", v, 10);
+    return 1.0f;
+}
+
+static int grade_on(void) { return s_grade.v > 0.0f || s_grade.k > 0.0f || s_grade.g != 1.0f; }
+
 static void grade_read(void)
 {
     static const float vib[5] = { 0.0f, 0.2f, 0.4f, 0.6f, 0.9f };
     static const float con[5] = { 0.0f, 0.15f, 0.3f, 0.45f, 0.65f };
     s_grade.v = grade_level("vibrance", vib);
     s_grade.k = grade_level("contrast", con);
-    const int on = s_grade.v > 0.0f || s_grade.k > 0.0f;
+    s_grade.g = grade_brightness();
+    const int on = grade_on();
     snprintf(s_grade.prefix, sizeof s_grade.prefix,
-             "#define GRADE_ON %d\n#define GRADE_V %.4f\n#define GRADE_K %.4f\n#define GRADE_P 0.3\n%s",
-             on, s_grade.v, s_grade.k, k_grade_fn);
-    if (on) printf("[D3D12] colour grade: vibrance %.2f, contrast %.2f%c", s_grade.v, s_grade.k, 10);
+             "#define GRADE_ON %d\n#define GRADE_V %.4f\n#define GRADE_K %.4f\n#define GRADE_P 0.3\n"
+             "#define GRADE_GAMMA %d\n#define GRADE_G %.4f\n%s",
+             on, s_grade.v, s_grade.k, s_grade.g != 1.0f, s_grade.g, k_grade_fn);
+    if (on) printf("[D3D12] colour grade: vibrance %.2f, contrast %.2f, brightness %.2f%c",
+                   s_grade.v, s_grade.k, s_grade.g, 10);
 }
 
 /* body with the grade before it, malloc'd; NULL when out of memory. */
@@ -5620,7 +5640,7 @@ static char* grade_src(const char* body, size_t len, size_t* n)
  * D3D12 hardware has (an option all the same: without it, FSR's picture is not graded, and the log says so). */
 static int grade_init(void)
 {
-    if (!(s_grade.v > 0.0f || s_grade.k > 0.0f)) return 0;
+    if (!grade_on()) return 0;
     ID3D12Device* dev = s_d3d.device;
     D3D12_FEATURE_DATA_D3D12_OPTIONS o;
     memset(&o, 0, sizeof o);
@@ -5711,10 +5731,11 @@ static int pp_build(int first);
 static char s_pp_key[160];
 static void pp_key(char out[160])
 {
-    snprintf(out, 160, "%s %s %s %s", ps3_settings_str("graphics", "scaling", NULL, "bilinear"),
+    snprintf(out, 160, "%s %s %s %s %s", ps3_settings_str("graphics", "scaling", NULL, "bilinear"),
              ps3_settings_str("graphics", "sharpening", NULL, "high"),
              ps3_settings_str("graphics", "vibrance", NULL, "off"),
-             ps3_settings_str("graphics", "contrast", NULL, "off"));
+             ps3_settings_str("graphics", "contrast", NULL, "off"),
+             ps3_settings_str("graphics", "brightness", NULL, "100"));
 }
 
 static int pp_init(void)
@@ -8545,7 +8566,8 @@ int rsx_d3d12_backend_live(const char* section, const char* key)
         return ps3_settings_ieq(key, "shader_hint");
     }
     if (!ps3_settings_ieq(section, "graphics")) return 0;
-    if (ps3_settings_ieq(key, "vibrance") || ps3_settings_ieq(key, "contrast")) return 1;
+    if (ps3_settings_ieq(key, "vibrance") || ps3_settings_ieq(key, "contrast") || ps3_settings_ieq(key, "brightness"))
+        return 1;
     if (ps3_settings_ieq(key, "anisotropy")) return s_d3d.samp_heap != NULL;
     if (ps3_settings_ieq(key, "sharpening")) return !s_up.dlss;
     if (ps3_settings_ieq(key, "scaling")) return !s_up.want;

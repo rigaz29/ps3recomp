@@ -19434,8 +19434,20 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                         D3D12_CLEAR_FLAGS zf = (D3D12_CLEAR_FLAGS)
                             (((dr->clear_mask & 0x1u) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
                              ((dr->clear_mask & 0x2u) ? D3D12_CLEAR_FLAG_STENCIL : 0));
+                        /* A shadow map takes as much of its surface as it needs, from the corner on, and God of
+                         * War: Ascension draws a frame's maps one after another into the same surface, each
+                         * cleared, drawn and read before the next. Maps left standing give large false shadows
+                         * with straight edges, on and off from frame to frame: what a report from an RX 9070 XT
+                         * shows, and the debug layer has nothing against the clears, so a clear of a part is
+                         * taken to fail there (not seen on a card of our own). The whole surface is cleared
+                         * instead; what lies past the part is never read.
+                         * RSX_SHADOW_CLEAR=0 clears the part only, as before. */
+                        static int whole = -1;
+                        if (whole < 0) { const char* e = getenv("RSX_SHADOW_CLEAR"); whole = !(e && *e == '0'); }
+                        const int zrect = zpart && !(whole && dr->no_color && cur_z >= 0 &&
+                                                     zsr.left <= 0 && zsr.top <= 0 && (dr->clear_mask & 0x3u) == 0x3u);
                         s_d3d.cmd_list->lpVtbl->ClearDepthStencilView(s_d3d.cmd_list, cur_dsv,
-                            zf, dr->clear_z, dr->clear_s, zpart ? 1 : 0, zpart ? &zsr : NULL);
+                            zf, dr->clear_z, dr->clear_s, zrect ? 1 : 0, zrect ? &zsr : NULL);
                         if (cur_z >= 0) { s_d3d.off_ds[cur_z].cleared = 1; s_d3d.off_ds[cur_z].gen++; }
                     }
                     if (cempty) continue;

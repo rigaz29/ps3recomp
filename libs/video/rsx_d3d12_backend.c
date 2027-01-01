@@ -18510,6 +18510,20 @@ static int pre_shareable(const D3D12DrawRecord* dr)
     for (int u = 0; u < VP_TEX_UNITS; u++) if (dr->tex_dz[u] >= 0) return 0;
     return !rec_reads_own(dr, dr->tex_rt);
 }
+
+/* A main-memory surface smaller than current_rt_off takes as sane (16 pixels): its own size, not the window's. The
+ * CPU reads it back, and one made at the window's size is drawn larger with it. God of War: Ascension measures its
+ * exposure in one pixel, with sampling offsets from that pixel's centre: at a render scale of 2 the pixel became
+ * 2x2 with centres at 0.25 and 0.75, its samples landed on other texels, and the frame was drawn 25% darker
+ * (1.5x: 13%; 3x has a pixel on the centre and was right). */
+static void main_small_dims(const D3D12DrawRecord* dr, u32* w, u32* h)
+{
+    if (!dr->mwb_off || dr->mwb_off != dr->rt_off || *w || *h) return;
+    if (!dr->mwb_w || !dr->mwb_h || dr->mwb_w > s_d3d.width || dr->mwb_h > s_d3d.height) return;
+    *w = dr->mwb_w;
+    *h = dr->mwb_h;
+}
+
 static void rf_prepass(u32 from, u32 to)
 {
     u32 fi = s_rf.fi; (void)fi;
@@ -18520,8 +18534,11 @@ static void rf_prepass(u32 from, u32 to)
      * size here, before any draw's SRV window points at them. */
     for (u32 _d = from; _d < to && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
-        if (dr->is_vp && dr->rt_off)
-            off_rt_get(dr->rt_off, dr->rt_w, dr->rt_h, dr->rt_fmt);
+        if (dr->is_vp && dr->rt_off) {
+            u32 w = dr->rt_w, h = dr->rt_h;
+            main_small_dims(dr, &w, &h);
+            off_rt_get(dr->rt_off, w, h, dr->rt_fmt);
+        }
         for (int _m = 0; _m < 3; _m++)
             if (dr->is_vp && dr->rt_mrt[_m])
                 off_rt_get(dr->rt_mrt[_m], dr->rt_w, dr->rt_h, dr->rt_fmt);

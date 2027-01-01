@@ -82,8 +82,8 @@ void rsx_d3d12_backend_key_hook(int (*fn)(int vk));
 void rsx_d3d12_backend_char_hook(void (*fn)(unsigned c));
 
 /* These settings are read again and take effect with the next frames: display.show_fps, shader_hint and vsync;
- * graphics.deband, cas, vibrance, contrast, brightness, sharpening, scaling (between bilinear, sharp and fsr1),
- * antialiasing and anisotropy. Any thread. Where they cannot (rsx_d3d12_backend_live), they wait for the next start. */
+ * graphics.deband, cas, vibrance, contrast, brightness, vignette, sharpening, scaling (between bilinear, sharp and
+ * fsr1), antialiasing and anisotropy. Any thread. Where they cannot (rsx_d3d12_backend_live), they wait for the next start. */
 void rsx_d3d12_backend_settings_changed(void);
 
 /* 1 if this setting can take effect while the title runs, in this session. */

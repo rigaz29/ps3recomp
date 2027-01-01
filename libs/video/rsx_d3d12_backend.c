@@ -531,8 +531,10 @@ static int s_rec_hud_cam;      /* recording: this frame's camera draws after the
 static float s_shadow = 1.0f;
 static int s_post_full;
 static int s_ao;        /* graphics.ambient_occlusion: 0 off, 1 on, 2 high (ao_draw) */
+static float s_vig;     /* graphics.vignette: how much darker the corners are, 0 off (vig_draw) */
 static void post_settings(void);
 static int s_ao_done;   /* drawn this frame */
+static int s_vig_done;
 static int s_rt_sub_bound = -1;   /* the target whose twin is bound now (rt_sub_draw), drawn 1:1 */
 #define TS_ON (RS_ON || s_shadow > 1.0f)
 /* A target a batch has bound or sampled grows only when the next batch first takes it. The prepass
@@ -558,7 +560,8 @@ static int grow_later(void)
  * descriptors (t0-t15) so multi-unit fragment programs see all their
  * textures. */
 #define AO_SRV       (DS_SRV_BASE + 2 * MAX_OFF_DS)   /* then ambient occlusion's own target (ao_draw) */
-#define DRAW_SRV_BASE ((AO_SRV + 1 + 31) & ~31)
+#define VIG_SRV      (AO_SRV + 1)                     /* the vignette's copy of the picture (vig_draw) */
+#define DRAW_SRV_BASE ((VIG_SRV + 1 + 31) & ~31)
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * VP_TEX_UNITS)
 static unsigned s_draw_srv = DRAW_SRV_BASE;   /* this batch's windows: the second half every other batch with gpu_overlap */
 
@@ -1518,9 +1521,9 @@ static void fg_dlssg_frame(const rsx_fsr3_frame* f)
 /* Every presented frame, before the list closes. */
 static void fg_frame(void)
 {
-    if (!s_fg_mode && !s_up.want) {   /* ambient occlusion alone: the frame's camera and marks start again */
+    if (!s_fg_mode && !s_up.want) {   /* ambient occlusion or the vignette alone: the frame's camera and marks start again */
         s_fg.cam_ok = s_fg.marked = s_fg.copied = s_fg.depth_ok = s_fg.ready = 0;
-        s_ao_done = 0;
+        s_ao_done = s_vig_done = 0;
         s_fg.obj_n = 0;
         return;
     }
@@ -1550,7 +1553,7 @@ static void fg_frame(void)
     }
     s_fg_last = now;
     s_fg.cam_ok = s_fg.marked = s_fg.copied = s_fg.depth_ok = s_fg.ready = 0;
-    s_ao_done = 0;
+    s_ao_done = s_vig_done = 0;
     s_fg.obj_n = 0;
     s_fg.obj_drawn = 0;
     if (s_up.ready) {
@@ -8561,6 +8564,8 @@ static void post_settings(void)
     s_cas = 0.0f;
     for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++)
         if (ps3_settings_ieq(c, k[i].name)) s_cas = k[i].v;
+    const char* vg = ps3_settings_str("graphics", "vignette", "D3D12_VIGNETTE", "off");
+    s_vig = ps3_settings_ieq(vg, "low") ? 0.3f : ps3_settings_ieq(vg, "medium") ? 0.5f : ps3_settings_ieq(vg, "high") ? 0.7f : 0.0f;
     if (s_deband || s_cas > 0.0f)
         printf("[D3D12] last pass: deband %s, CAS %s%c", s_deband ? "on" : "off", c ? c : "off", 10);
 }
@@ -8784,7 +8789,8 @@ int rsx_d3d12_backend_live(const char* section, const char* key)
         return ps3_settings_ieq(key, "shader_hint");
     }
     if (!ps3_settings_ieq(section, "graphics")) return 0;
-    if (ps3_settings_ieq(key, "vibrance") || ps3_settings_ieq(key, "contrast") || ps3_settings_ieq(key, "brightness"))
+    if (ps3_settings_ieq(key, "vibrance") || ps3_settings_ieq(key, "contrast") || ps3_settings_ieq(key, "brightness") ||
+        ps3_settings_ieq(key, "vignette"))
         return 1;
     if (ps3_settings_ieq(key, "anisotropy")) return s_d3d.samp_heap != NULL;
     if (ps3_settings_ieq(key, "sharpening")) return !s_up.dlss;
@@ -15034,7 +15040,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             !wide_is_snapshot(dr->tex[0].off, dr->tex[0].w, dr->tex[0].h))
             vpx[7] = -1.0f / s_wide;
     }
-    if ((FG_INPUTS() || s_ao) && !s_fg.cam_ok && dr && dr->zeta_off && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
+    if ((FG_INPUTS() || s_ao || s_vig > 0.0f) && !s_fg.cam_ok && dr && dr->zeta_off && dr->rt_w == s_d3d.width && dr->rt_h == s_d3d.height &&
         vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].uses_cam) {
         const float* m = c + s_fg.cam_reg * 4;
         if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f) {
@@ -16740,6 +16746,141 @@ static int ao_draw(int zi, D3D12_CPU_DESCRIPTOR_HANDLE target)
     return 1;
 }
 
+/* graphics.vignette = low, medium or high (D3D12_VIGNETTE): the picture's corners darker, over the finished scene and
+ * before its HUD, where the ambient occlusion goes too (fg_marker, or the frame's end without a HUD). Only a frame with
+ * a 3D scene has it, so logos, films and loading screens do not. The colour times 1 in the middle of the screen, from
+ * 0.45 of the way to a corner on down to 1 - s_vig in it, whatever the screen's shape. Read from a copy rather than
+ * blended, for a noise of half a step on the result: a multiply rounded to 8 bits leaves rings in dark places. */
+static ID3D12RootSignature* s_vig_rs;
+static ID3D12PipelineState* s_vig_pso;
+static ID3D12Resource* s_vig_src;      /* the copy */
+static u32 s_vig_w, s_vig_h;
+
+static int vig_init(void)
+{
+    if (s_vig_pso) return 1;
+    static int failed;
+    if (failed) return 0;
+    failed = 1;
+    static const char vs[] =
+        "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+        "    float2 p = float2((id << 1) & 2, id & 2);\n"
+        "    return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);\n"
+        "}\n";
+    static const char ps[] =
+        "Texture2D<float4> src : register(t0);\n"
+        "cbuffer C : register(b0) { float4 k; };\n"   /* 1 / size, the amount */
+        "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+        "    float2 p = pos.xy * k.xy * 2.0 - 1.0;\n"
+        "    float f = 1.0 - k.z * smoothstep(0.45, 1.0, length(p) * 0.70710678);\n"
+        "    if (f >= 1.0) discard;\n"
+        "    float n = frac(52.9829189 * frac(dot(floor(pos.xy), float2(0.06711056, 0.00583715))));\n"
+        "    return float4(src.Load(int3(pos.xy, 0)).rgb * f + (n - 0.5) / 255.0, 1.0);\n"
+        "}\n";
+    ID3DBlob *vb = NULL, *pb = NULL, *err = NULL, *sig = NULL;
+    if (FAILED(rsx_compile_own(vs, sizeof vs - 1, "vig_vs", NULL, NULL, "main", "vs_5_0", 0, 0, &vb, &err)) ||
+        FAILED(rsx_compile_own(ps, sizeof ps - 1, "vig_ps", NULL, NULL, "main", "ps_5_0", 0, 0, &pb, &err))) {
+        printf("[D3D12] the vignette's shaders: %s%c", err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?", 10);
+        return 0;
+    }
+    D3D12_DESCRIPTOR_RANGE rg = {0};
+    rg.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg.NumDescriptors = 1;
+    D3D12_ROOT_PARAMETER rp[2] = {0};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable.NumDescriptorRanges = 1;
+    rp[0].DescriptorTable.pDescriptorRanges = &rg;
+    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[1].Constants.Num32BitValues = 4;
+    rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd = {0};
+    rd.NumParameters = 2; rd.pParameters = rp;
+    int ok = SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) &&
+             SUCCEEDED(s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0, sig->lpVtbl->GetBufferPointer(sig),
+                       sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_vig_rs));
+    if (ok) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+        pd.pRootSignature = s_vig_rs;
+        pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
+        pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
+        pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
+        pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+        pd.SampleMask = UINT_MAX;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pd.SampleDesc.Count = 1;
+        ok = SUCCEEDED(s_d3d.device->lpVtbl->CreateGraphicsPipelineState(s_d3d.device, &pd, &IID_ID3D12PipelineState,
+                                                                         (void**)&s_vig_pso));
+    }
+    if (sig) sig->lpVtbl->Release(sig);
+    vb->lpVtbl->Release(vb);
+    pb->lpVtbl->Release(pb);
+    if (!ok) return 0;
+    failed = 0;
+    return 1;
+}
+
+/* The vignette on a picture of the render's size (R8G8B8A8, in RENDER_TARGET, and left so). Once a frame. Leaves the
+ * guest path's root signature, heaps and targets unbound; 1 if it drew. */
+static int vig_draw(ID3D12Resource* pic, D3D12_CPU_DESCRIPTOR_HANDLE target)
+{
+    const float amount = s_vig;
+    if (!(amount > 0.0f) || s_vig_done || !s_fg.cam_ok || !pic || !vig_init()) return 0;
+    const u32 w = s_d3d.pw, h = s_d3d.ph;
+    if (!s_vig_src || s_vig_w != w || s_vig_h != h) {
+        if (s_vig_src) { wait_for_gpu(); rf_release(s_vig_src); s_vig_src = NULL; }
+        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td = {0};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL, &IID_ID3D12Resource, (void**)&s_vig_src))) {
+            s_vig_src = NULL;
+            return 0;
+        }
+        srv_write(VIG_SRV, s_vig_src, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        s_vig_w = w; s_vig_h = h;
+        printf("[D3D12] vignette: the corners %.0f%% darker, %ux%u%c", amount * 100.0f, w, h, 10);
+    }
+    ID3D12GraphicsCommandList* cl = s_d3d.cmd_list;
+    pp_barrier(pic, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    pp_barrier(s_vig_src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION to = {0}, from = {0};
+    to.pResource = s_vig_src; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    from.pResource = pic; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const D3D12_BOX box = { 0, 0, 0, w, h, 1 };
+    cl->lpVtbl->CopyTextureRegion(cl, &to, 0, 0, 0, &from, &box);
+    pp_barrier(s_vig_src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    pp_barrier(pic, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl->lpVtbl->OMSetRenderTargets(cl, 1, &target, FALSE, NULL);
+    const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+    const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
+    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_vig_rs);
+    ID3D12DescriptorHeap* hp[] = { s_d3d.srv_heap };
+    cl->lpVtbl->SetDescriptorHeaps(cl, 1, hp);
+    D3D12_GPU_DESCRIPTOR_HANDLE g;
+    s_d3d.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &g);
+    g.ptr += (u64)VIG_SRV * s_d3d.srv_inc;
+    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 0, g);
+    const float k[4] = { 1.0f / (float)w, 1.0f / (float)h, amount, 0.0f };
+    cl->lpVtbl->SetGraphicsRoot32BitConstants(cl, 1, 4, k, 0);
+    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->lpVtbl->SetPipelineState(cl, s_vig_pso);
+    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
+    s_vig_done = 1;
+    return 1;
+}
+
 /* A clear of depth alone on a display surface, in the depth surface the scene drew with: the
  * picture is finished and the HUD comes next (God of War: Ascension, when it has a HUD to
  * draw), and the clear is about to wipe the scene's depth. Both are copied here. Nothing
@@ -16767,6 +16908,16 @@ static int fg_marker(const D3D12DrawRecord* dr)
                                             (unsigned long long)s_d3d.frame_count, 10);
                 }
             }
+        }
+    }
+    if (s_vig > 0.0f && s_fg.cam_ok && !s_vig_done) {   /* after the occlusion, before FG's copies as well */
+        const int ri = off_rt_find(dr->rt_off);
+        OffRT* rt = ri >= 0 ? &s_d3d.off_rt[ri] : NULL;
+        if (rt && rt->dxgi == DXGI_FORMAT_R8G8B8A8_UNORM && rt->w == s_d3d.width && rt->h == s_d3d.height) {
+            const D3D12_RESOURCE_STATES was = rt->st;
+            off_rt_transition(ri, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            drew |= vig_draw(rt->res, off_rt_rtv(ri));
+            off_rt_transition(ri, was);
         }
     }
     if (!FG_INPUTS() || !s_fg.cam_ok || dr->zeta_off != s_fg.depth_off) return drew;
@@ -20412,6 +20563,12 @@ skip_dump_consider: ;
                                         (unsigned long long)s_d3d.frame_count, 10);
             }
         }
+    }
+    if (s_present_this_frame && s_vig > 0.0f && !s_vig_done && s_fg.cam_ok) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+        s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv);
+        rtv.ptr += fi * s_d3d.rtv_descriptor_size;
+        vig_draw(s_d3d.render_targets[fi], rtv);
     }
     int dumping = (s_d3d.dump_frames_left > 0 && s_d3d.readback_buf
                    && s_d3d.dump_skip_left == 0);

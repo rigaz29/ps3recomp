@@ -337,6 +337,8 @@ static u32 s_seg_n;
 static int s_raw_run_valid;
 /* The resident parts of vp_vb and vp_ib (rsx_kept.h): sizes in bytes and indexes, what is used. */
 static u32 s_res_vb_size, s_res_ib_size, s_res_vb_used, s_res_ib_used;
+static u32 s_res_vb_max, s_res_ib_max;  /* as far as they grow (up_batch_end) */
+static u32 s_vb_half, s_ib_half;        /* a parity half of vp_vb in bytes, of vp_ib in indexes: these grow too */
 static u32 s_res_gen;           /* what a block was put there under; a new one starts it over */
 static int s_res_full;          /* a block found no room: start over after this batch */
 /* Starting over: no draw takes the resident part (they go through the ring) until the fence reaches s_res_retire, the
@@ -831,10 +833,6 @@ typedef struct {
     ID3D12Resource*       vp_ib;                /* u32 indices of indexed VP draws, per-frame */
     void*                 vp_ib_mapped;
     u32                   vp_ib_offset;         /* in indices */
-    ID3D12Resource*       vp_cb;                /* per-draw VP constant slots    */
-    void*                 vp_cb_mapped;
-    ID3D12Resource*       vp_fpcb;              /* per-draw FP texscale (b1)     */
-    void*                 vp_fpcb_mapped;
     int                   vp_ready;             /* VS+PSO compiled ok            */
     u32                   vp_compiled_bytes;    /* ucode size when last compiled */
     ID3DBlob*             vp_vs_blob;           /* kept for guest-FP PSO builds  */
@@ -908,6 +906,22 @@ static void rt_start(void);
 static void rt_stop(void);
 static void rt_publish(void);
 static void rt_released(void);
+
+/* The per-draw constants' upload buffers, vp_cb (b0) and vp_fpcb (b1): two halves by vp_parity. They start small
+ * and double when a batch wants more, between two of its draws: what is there goes along at the same place in its
+ * half, so the slots handed out stay good, and the buffer before is let go with the batch (up_batch_end). `cur` is
+ * swapped whole: the render thread, which may be at an earlier draw, sees one buffer or the other. */
+typedef struct { ID3D12Resource* res; u8* map; u64 va; u32 half; } UpHalves;
+typedef struct {
+    const char* name;
+    u32 max, guard;                 /* a half's most bytes; spare bytes after the second */
+    UpHalves v[8];
+    int n, freed;
+    UpHalves* volatile cur;         /* NULL: there is none */
+} UpGrow;
+static UpGrow s_cbuf = { "vertex constants", 0, 0, {{0}}, 0, 0, NULL };
+static UpGrow s_fbuf = { "pixel constants", 0, 0, {{0}}, 0, 0, NULL };
+static void up_buffers_make(void);
 static void rt_render(int present, int full);
 static void rt_excl_begin(void);
 static void rt_excl_end(void);
@@ -1050,8 +1064,8 @@ static void dm_say_draw(const DrawMark* m)
     fprintf(stderr, "[draw-marks] draw %u, op %u of frame %llu: vertex program 0x%08X, pixel program at 0x%08X, %u indexes in "
             "%u parts%s, target 0x%08X %ux%u%s, viewport %ux%u", m->id, m->op, (unsigned long long)m->frame, m->vs, m->fp,
             m->count, m->segs, m->raw ? ", raw" : "", m->rt, m->w, m->h, m->zonly ? " depth only" : "", m->vw, m->vh);
-    if (dm_loops(m) && s_d3d.vp_cb_mapped) {   /* God of War: Ascension's: the ends of the lights' ranges, and the step */
-        const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped + ((u64)m->par * VP_CB_SLOTS + m->cb) * VP_CB_STRIDE);
+    if (dm_loops(m) && s_cbuf.cur) {   /* God of War: Ascension's: the ends of the lights' ranges, and the step */
+        const float* c = (const float*)((const char*)s_cbuf.cur->map + (u64)m->par * s_cbuf.cur->half + (u64)m->cb * VP_CB_STRIDE);
         fprintf(stderr, ", loops: c465-467 %g %g %g, c310-314 w %g %g %g %g %g", c[465 * 4], c[466 * 4], c[467 * 4],
                 c[310 * 4 + 3], c[311 * 4 + 3], c[312 * 4 + 3], c[313 * 4 + 3], c[314 * 4 + 3]);
     }
@@ -5185,66 +5199,10 @@ static int init_d3d12(u32 width, u32 height)
     {
         vp_root_sig_make();
 
-        /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
-        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC bd = {0};
-        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Height = 1;
-        bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
-        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_RANGE nr = {0,0};
-
-        /* VTX_RESIDENT_MB: a resident part after the two halves (rsx_kept.h), and an eighth of it
-         * in indexes after vp_ib's: half as many bytes as the vertexes. With a sixteenth the indexes
-         * ran out first, at the temple with 128-192 of the 256 MB of vertexes used (issue #9). */
-        { const char* e = getenv("VTX_RESIDENT_MB");
-          s_res_vb_size = e ? (u32)atoi(e) << 20 : 0;
-          s_res_ib_size = s_res_vb_size / 8u; }
-        bd.Width = (u64)MAX_VERTICES * 256 * 2 + s_res_vb_size;  /* generic VP vertex: 16 float4 slots,
-                                          * DOUBLE-buffered by frame parity so a
-                                          * new frame's upload never overwrites
-                                          * vertices the in-flight GPU frame is
-                                          * still reading (was: torn/missing
-                                          * triangles mixing stale+new verts) */
-        /* Failure here leaves vp_vb_mapped NULL and every VP draw silently
-         * declines to upload -- the scene just does not render, with no error
-         * anywhere. Report the size too: this buffer is
-         * MAX_VERTICES * 256 * 2 bytes and grows fast. */
-        fprintf(stderr, "[VPVB] per-frame vertex buffer: %llu MB (%u verts, x2 parity)%c",
-                (unsigned long long)(bd.Width >> 20), (unsigned)MAX_VERTICES, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_vb)))
-            s_d3d.vp_vb->lpVtbl->Map(s_d3d.vp_vb, 0, &nr, &s_d3d.vp_vb_mapped);
-        else
-            fprintf(stderr, "[VPVB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
-
-        bd.Width = (u64)VP_MAX_INDICES * 4 * 2 + (u64)s_res_ib_size * 4;   /* u32 indices, x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_ib)))
-            s_d3d.vp_ib->lpVtbl->Map(s_d3d.vp_ib, 0, &nr, &s_d3d.vp_ib_mapped);
-        else
-            fprintf(stderr, "[VPIB] allocation failed -- indexed draws are expanded to lists%c", 10);
-
-        bd.Width = (u64)VP_CB_STRIDE * VP_CB_SLOTS * 2;   /* per-draw constant slots, x2 parity */
-        /* A failure here is silent and catastrophic: vp_record_cb returns early,
-         * every draw loses its constants, and the whole scene transforms by
-         * zeros -- indistinguishable from a broken vertex program. Say so. */
-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB (%d slots a batch, %d draws)%c",
-                (unsigned long long)(bd.Width >> 20), VP_CB_SLOTS, MAX_DRAWS, 10);
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_cb)))
-            s_d3d.vp_cb->lpVtbl->Map(s_d3d.vp_cb, 0, &nr, &s_d3d.vp_cb_mapped);
-
-        bd.Width = (u64)FPCB_HALF * 2 + FPCB_GUARD;  /* per-draw FP slots (b1), x2 parity */
-        if (SUCCEEDED(s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp,
-                D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
-                &IID_ID3D12Resource, (void**)&s_d3d.vp_fpcb)))
-            s_d3d.vp_fpcb->lpVtbl->Map(s_d3d.vp_fpcb, 0, &nr, &s_d3d.vp_fpcb_mapped);
+        up_buffers_make();
 
         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
-               (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
+               (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)(s_cbuf.cur ? s_cbuf.cur->res : NULL));
     }
 
     printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
@@ -5321,6 +5279,266 @@ static void dead_free(void)
         s_dead_n -= s_dead_at;
         s_dead_at = 0;
     }
+}
+
+/* An upload buffer of `bytes`, mapped for good. */
+static HRESULT up_make(u64 bytes, ID3D12Resource** res, void** map)
+{
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {0};
+    D3D12_RANGE nr = {0, 0};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = bytes; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    *res = NULL; *map = NULL;
+    HRESULT hr = s_d3d.device->lpVtbl->CreateCommittedResource(s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &bd,
+        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)res);
+    if (SUCCEEDED(hr)) hr = (*res)->lpVtbl->Map(*res, 0, &nr, map);
+    if (FAILED(hr) && *res) { (*res)->lpVtbl->Release(*res); *res = NULL; }
+    return hr;
+}
+
+/* From one upload buffer to another: an upload heap's memory is write-combined, and a plain read of it is some
+ * twenty times slower than these loads. Both at a multiple of 16, as every half and every kept block is. */
+static void up_copy(u8* d, const u8* s, size_t n)
+{
+    size_t i = 0;
+    _mm_mfence();
+    for (; i + 64 <= n; i += 64) {
+        const __m128i a = _mm_stream_load_si128((__m128i*)(s + i)), b = _mm_stream_load_si128((__m128i*)(s + i + 16));
+        const __m128i c = _mm_stream_load_si128((__m128i*)(s + i + 32)), e = _mm_stream_load_si128((__m128i*)(s + i + 48));
+        _mm_stream_si128((__m128i*)(d + i), a);      _mm_stream_si128((__m128i*)(d + i + 16), b);
+        _mm_stream_si128((__m128i*)(d + i + 32), c); _mm_stream_si128((__m128i*)(d + i + 48), e);
+    }
+    if (i < n) memcpy(d + i, s + i, n - i);
+    _mm_sfence();
+}
+
+/* A half of at least `need` bytes: 0 when it cannot be had, and the buffer stays as it is. */
+static int up_grow(UpGrow* g, u32 need)
+{
+    UpHalves* o = g->cur;
+    if (o && o->half >= need) return 1;
+    if (need > g->max || g->n >= (int)(sizeof g->v / sizeof g->v[0])) return 0;
+    u32 half = o ? o->half : need;
+    while (half < need) half = half > g->max / 2u ? g->max : half * 2u;
+    UpHalves* h = &g->v[g->n];
+    void* map = NULL;
+    const double t0 = perf_now();
+    const HRESULT hr = up_make(2ull * half + g->guard, &h->res, &map);
+    if (FAILED(hr)) {
+        fprintf(stderr, "[D3D12] the %s' buffer: no 2 x %u KB (0x%08lX)%c", g->name, half >> 10, (unsigned long)hr, 10);
+        g->max = o ? o->half : 0;
+        return 0;
+    }
+    h->map = (u8*)map;
+    h->va = h->res->lpVtbl->GetGPUVirtualAddress(h->res);
+    h->half = half;
+    if (o) for (u32 p = 0; p < 2; p++) up_copy(h->map + (size_t)p * half, o->map + (size_t)p * o->half, o->half);
+    g->n++;
+    InterlockedExchangePointer((PVOID volatile*)&g->cur, h);
+    fprintf(stderr, "[D3D12] the %s' buffer: 2 x %u KB, %.1f ms%c", g->name, half >> 10, (perf_now() - t0) * 1000.0, 10);
+    return 1;
+}
+
+/* vp_vb and vp_ib: two halves and the resident part after them (rsx_kept.h). They had room for the largest batch
+ * anyone had seen from the start, 640 MB of memory, and God of War: Ascension's heaviest places use a fifth of it.
+ * They start small now, and a larger pair is made on a thread of its own, the resident bytes copied there, and takes
+ * the old one's place at the end of a batch: no frame waits for it. When:
+ * - a batch took more than two thirds of a half;
+ * - the resident part fills up with blocks that are still drawn. Most of it is blocks the game has let go, though
+ *   (39 of 103 MB drawn in the Hecatonchires' arena): then the new pair is no larger and empty, and the blocks drawn
+ *   go in again, straight there. It started over in place before, its draws through the halves for a frame or two
+ *   until the GPU was done with it; that is left for when no new pair can be had.
+ * A batch that outgrows its half before the new pair is there loses what it lost when it outgrew the old size.
+ * D3D12_UPLOAD_GROW=0: the whole size from the start; n > 1: an nth of the start's sizes, to try the growing. */
+typedef struct {
+    const char* name;
+    ID3D12Resource** res; void** map;
+    u32 unit;                       /* bytes an entry of the sizes below */
+    u32 *half, *kept, *used, *kept_max;
+    u32 half_max;
+    u32 nhalf, nkept, copied;       /* the one being made */
+    ID3D12Resource* nres; void* nmap;
+} BigUp;
+static BigUp s_big[2] = {
+    { "vertex", &s_d3d.vp_vb, &s_d3d.vp_vb_mapped, 1, &s_vb_half, &s_res_vb_size, &s_res_vb_used, &s_res_vb_max },
+    { "index",  &s_d3d.vp_ib, &s_d3d.vp_ib_mapped, 4, &s_ib_half, &s_res_ib_size, &s_res_ib_used, &s_res_ib_max },
+};
+static struct {
+    volatile LONG state;            /* 0 idle, 1 being made, 2 made, 3 failed */
+    HANDLE th;
+    int fresh;                      /* the resident part starts over in it */
+    int off;                        /* no more: one failed, or D3D12_UPLOAD_GROW=0 */
+    u32 gen, batch, fresh_at;
+    HRESULT hr;
+    double ms;
+} s_bigjob;
+static int s_res_want;              /* a block found no room in the resident part */
+/* What of the resident part is still drawn: the bytes and indexes of the blocks drawn in this stretch of RES_STRETCH
+ * batches, and in the one before. */
+#define RES_STRETCH 128u
+static u32 s_res_stretch = 1, s_res_live[2], s_res_live_was[2];
+
+static u32 up_div(void)
+{
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("D3D12_UPLOAD_GROW"); v = e ? atoi(e) : 1; if (v < 0) v = 1; }
+    return (u32)v;
+}
+/* A size to start with: `want`, as D3D12_UPLOAD_GROW has it, in whole `step`s; never more than max. */
+static u32 up_start(u32 want, u32 max, u32 step)
+{
+    const u32 d = up_div();
+    if (!d || !max) return max;
+    want = (want / d + step - 1u) / step * step;
+    return want < max ? want : max;
+}
+
+static void up_buffers_make(void)
+{
+    /* The vertexes: a generic VP vertex is 16 float4 slots, in halves by frame parity, so a new frame's
+     * upload never overwrites vertices the in-flight GPU frame is still reading (was: torn or missing
+     * triangles mixing stale and new ones). VTX_RESIDENT_MB: a resident part after the two halves
+     * (rsx_kept.h), and an eighth of it in indexes after vp_ib's: half as many bytes as the vertexes. With a
+     * sixteenth the indexes ran out first, at the temple with 128-192 of the 256 MB of vertexes used
+     * (issue #9). What they start with, and how they grow: up_batch_end. */
+    { const char* e = getenv("VTX_RESIDENT_MB");
+      s_res_vb_max = e ? (u32)atoi(e) << 20 : 0;
+      s_res_ib_max = s_res_vb_max / 8u; }
+    s_big[0].half_max = (u32)MAX_VERTICES * 256u;
+    s_big[1].half_max = VP_MAX_INDICES;
+    s_vb_half = up_start(48u << 20, s_big[0].half_max, 1u << 20);
+    s_ib_half = up_start(6u << 20, s_big[1].half_max, 1u << 18);
+    s_res_vb_size = up_start(64u << 20, s_res_vb_max, 1u << 20);
+    s_res_ib_size = up_start(8u << 20, s_res_ib_max, 1u << 18);
+    /* Failure here leaves vp_vb_mapped NULL and every VP draw silently
+     * declines to upload -- the scene just does not render, with no error
+     * anywhere. */
+    for (int i = 0; i < 2; i++) {
+        BigUp* b = &s_big[i];
+        const u64 bytes = (2ull * *b->half + *b->kept) * b->unit;
+        fprintf(stderr, "[D3D12] the %s buffer: %llu MB, as far as %llu%c", b->name, (unsigned long long)(bytes >> 20),
+                (unsigned long long)((2ull * b->half_max + *b->kept_max) * b->unit >> 20), 10);
+        if (FAILED(up_make(bytes, b->res, b->map)))
+            fprintf(stderr, "[D3D12] ALLOCATION FAILED -- %s%c",
+                    i ? "indexed draws are expanded to lists" : "no VP geometry will render", 10);
+    }
+    /* A failure here is silent and catastrophic: vp_record_cb returns early,
+     * every draw loses its constants, and the whole scene transforms by
+     * zeros -- indistinguishable from a broken vertex program. up_grow says so. */
+    s_bigjob.off = !up_div();
+    s_cbuf.max = (u32)VP_CB_STRIDE * VP_CB_SLOTS;
+    up_grow(&s_cbuf, up_start(1024u * VP_CB_STRIDE, s_cbuf.max, 16u * VP_CB_STRIDE));
+    s_fbuf.max = FPCB_HALF;
+    s_fbuf.guard = FPCB_GUARD;
+    up_grow(&s_fbuf, up_start(4u << 20, s_fbuf.max, 64u << 10));
+}
+
+static u32 big_mb(const BigUp* b, u32 n) { return (u32)((u64)n * b->unit >> 20); }
+
+static DWORD WINAPI big_make(LPVOID p)
+{
+    (void)p;
+    const double t0 = perf_now();
+    HRESULT hr = S_OK;
+    for (int i = 0; i < 2 && SUCCEEDED(hr); i++) {
+        BigUp* b = &s_big[i];
+        hr = up_make((2ull * b->nhalf + b->nkept) * b->unit, &b->nres, &b->nmap);
+        if (SUCCEEDED(hr) && b->copied)
+            up_copy((u8*)b->nmap + 2ull * b->nhalf * b->unit, (const u8*)*b->map + 2ull * *b->half * b->unit,
+                    (size_t)b->copied * b->unit);
+    }
+    s_bigjob.hr = hr;
+    s_bigjob.ms = (perf_now() - t0) * 1000.0;
+    InterlockedExchange(&s_bigjob.state, SUCCEEDED(hr) ? 2 : 3);
+    return 0;
+}
+
+/* The new pair in place of the old one, which the batch just recorded still names. */
+static void big_swap(void)
+{
+    const double t0 = perf_now();
+    const int whole = s_bigjob.gen != s_res_gen;        /* started over meanwhile: what is there now is all new */
+    for (int i = 0; i < 2; i++) {
+        BigUp* b = &s_big[i];
+        const u32 from = whole ? 0u : b->copied;        /* else what the blocks since have added */
+        if (!s_bigjob.fresh && *b->used > from)
+            up_copy((u8*)b->nmap + (2ull * b->nhalf + from) * b->unit,
+                    (const u8*)*b->map + (2ull * *b->half + from) * b->unit, (size_t)(*b->used - from) * b->unit);
+        dead_add(*b->res, 0, 0, 0);
+        *b->res = b->nres; *b->map = b->nmap;
+        *b->half = b->nhalf; *b->kept = b->nkept;
+        b->nres = NULL; b->nmap = NULL;
+    }
+    if (s_bigjob.fresh) {
+        s_res_vb_used = s_res_ib_used = 0;
+        s_res_gen++;
+        s_bigjob.fresh_at = s_bigjob.batch;
+    }
+    static u32 n;
+    if (++n <= 32 || !(n & (n - 1)))
+        fprintf(stderr, "[D3D12] new vertex and index buffers (%u): 2 x %u MB and %u MB kept, 2 x %u MB and %u MB kept%s; "
+                        "made in %.1f ms beside the game, %.1f ms here%c", n, big_mb(&s_big[0], s_vb_half),
+                big_mb(&s_big[0], s_res_vb_size), big_mb(&s_big[1], s_ib_half), big_mb(&s_big[1], s_res_ib_size),
+                s_bigjob.fresh ? ", started over" : "", s_bigjob.ms, (perf_now() - t0) * 1000.0, 10);
+}
+
+/* The end of a batch, its list recorded and nothing of the next one written: its use of the halves, in bytes and
+ * indexes. The list names the buffers of now, so those replaced go once it has run. */
+static void up_batch_end(u32 vb_used, u32 ib_used)
+{
+    UpGrow* const gs[2] = { &s_cbuf, &s_fbuf };
+    for (int i = 0; i < 2; i++)
+        for (; gs[i]->freed < gs[i]->n - 1; gs[i]->freed++) dead_add(gs[i]->v[gs[i]->freed].res, 0, 0, 0);
+    if (++s_bigjob.batch % RES_STRETCH == 0) {
+        for (int i = 0; i < 2; i++) { s_res_live_was[i] = s_res_live[i]; s_res_live[i] = 0; }
+        s_res_stretch++;
+    }
+    if (s_bigjob.off || !s_d3d.vp_vb || !s_d3d.vp_ib) return;
+    const LONG st = InterlockedCompareExchange(&s_bigjob.state, 0, 0);
+    if (st == 1) return;
+    if (st) {
+        WaitForSingleObject(s_bigjob.th, INFINITE);
+        CloseHandle(s_bigjob.th);
+        s_bigjob.th = NULL;
+        s_bigjob.state = 0;
+        if (st == 2) { big_swap(); return; }
+        fprintf(stderr, "[D3D12] no new vertex and index buffers (0x%08lX): they stay as they are%c",
+                (unsigned long)s_bigjob.hr, 10);
+        for (int i = 0; i < 2; i++)
+            if (s_big[i].nres) { s_big[i].nres->lpVtbl->Release(s_big[i].nres); s_big[i].nres = NULL; }
+        s_bigjob.off = 1;
+        return;
+    }
+    int grow = 0, full = 0;
+    for (int i = 0; i < 2; i++) {
+        BigUp* b = &s_big[i];
+        const u32 took = i ? ib_used : vb_used;
+        const u32 live = s_res_live[i] > s_res_live_was[i] ? s_res_live[i] : s_res_live_was[i];
+        b->nhalf = *b->half; b->nkept = *b->kept;
+        while (took > b->nhalf / 3u * 2u && b->nhalf < b->half_max)
+            b->nhalf = b->nhalf > b->half_max / 2u ? b->half_max : b->nhalf * 2u;
+        if (*b->used > *b->kept / 8u * 7u) full = 1;
+        if (s_res_want || *b->used > *b->kept / 4u * 3u)        /* with room for the blocks to come and go */
+            while (live > b->nkept / 8u * 3u && b->nkept < *b->kept_max)
+                b->nkept = b->nkept > *b->kept_max / 2u ? *b->kept_max : b->nkept * 2u;
+        if (b->nhalf != *b->half) grow = 1;
+    }
+    if (s_big[1].nkept < s_big[0].nkept / 8u) s_big[1].nkept = s_big[0].nkept / 8u;    /* the parts grow together */
+    if (s_big[0].nkept < s_big[1].nkept * 8u) s_big[0].nkept = s_big[1].nkept * 8u;
+    if (s_big[0].nkept != s_res_vb_size || s_big[1].nkept != s_res_ib_size) grow = 1;
+    full |= s_res_want;
+    s_res_want = 0;
+    const int more = s_big[0].nkept != s_res_vb_size || s_big[1].nkept != s_res_ib_size;
+    /* not one after the other when what is drawn does not fit the largest size */
+    s_bigjob.fresh = full && !more && s_res_vb_size && s_bigjob.batch - s_bigjob.fresh_at > 2u * RES_STRETCH;
+    if (!grow && !s_bigjob.fresh) return;
+    for (int i = 0; i < 2; i++) s_big[i].copied = s_bigjob.fresh ? 0u : *s_big[i].used & ~255u;  /* up_copy's 16 bytes */
+    s_bigjob.gen = s_res_gen;
+    s_bigjob.state = 1;
+    s_bigjob.th = CreateThread(NULL, 0, big_make, NULL, 0, NULL);
+    if (!s_bigjob.th) { s_bigjob.state = 0; s_bigjob.off = 1; }
 }
 
 static int rt_mode_wanted(void);
@@ -9582,15 +9800,15 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
          * for the largest non-zero slot so a mis-placed MVP is obvious. Records
          * live at slot==draw-index; parity is post-^1 here (capture is after the
          * frame's vp_parity flip), so read the other half. */
-        if (s_d3d.vp_cb_mapped) {
+        if (s_cbuf.cur) {
             u32 par = (u32)(s_d3d.vp_parity ^ 1);
             fprintf(mf, "--- vp constants (first offscreen geometry draws) ---\n");
             int shown = 0;
             for (u32 d = 0; d < ndraws && d < MAX_DRAWS && shown < 4; d++) {
                 const D3D12DrawRecord* r = &s_d3d.draws[d];
                 if (r->is_clear || !r->rt_off) continue;
-                const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped
-                    + ((u64)par * VP_CB_SLOTS + r->cb_slot) * VP_CB_STRIDE);
+                const float* c = (const float*)((const char*)s_cbuf.cur->map
+                    + (u64)par * s_cbuf.cur->half + (u64)r->cb_slot * VP_CB_STRIDE);
                 int last_nz = -1; float maxabs = 0.0f;
                 for (int i = 0; i < RSX_MAX_VERTEX_CONSTANTS * 4; i++) {
                     float a = c[i] < 0 ? -c[i] : c[i];
@@ -9618,8 +9836,8 @@ static void rsx_capture_frame(u32 fi, u32 ndraws, u32 capidx)
             for (u32 d = 0; d < ndraws && d < MAX_DRAWS && nshown < 48; d++) {
                 const D3D12DrawRecord* r = &s_d3d.draws[d];
                 if (r->is_clear || !r->dbt) continue;
-                const float* c = (const float*)((const char*)s_d3d.vp_cb_mapped
-                    + ((u64)par * VP_CB_SLOTS + r->cb_slot) * VP_CB_STRIDE);
+                const float* c = (const float*)((const char*)s_cbuf.cur->map
+                    + (u64)par * s_cbuf.cur->half + (u64)r->cb_slot * VP_CB_STRIDE);
                 fprintf(mf, "op%03u vs=%d n=%u sref=0x%02X\n", d, r->vs_idx, r->vertex_count,
                         (unsigned)r->stencil_ref);
                 for (int sl = 0; sl < RSX_MAX_VERTEX_CONSTANTS; sl++) {
@@ -14447,8 +14665,8 @@ static void vp_draw_raw(const D3D12DrawRecord* dr, int* ib_bound, int* raw_bound
     if (!*ib_bound) {
         D3D12_INDEX_BUFFER_VIEW ibv;
         ibv.BufferLocation = s_d3d.vp_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_ib)
-                           + (u64)s_d3d.vp_parity * VP_MAX_INDICES * 4;
-        ibv.SizeInBytes = (2u - s_d3d.vp_parity) * VP_MAX_INDICES * 4 + s_res_ib_size * 4;   /* and the resident part */
+                           + (u64)s_d3d.vp_parity * s_ib_half * 4;
+        ibv.SizeInBytes = (2u - s_d3d.vp_parity) * s_ib_half * 4 + s_res_ib_size * 4;   /* and the resident part */
         ibv.Format = DXGI_FORMAT_R32_UINT;
         cl->lpVtbl->IASetIndexBuffer(cl, &ibv);
         *ib_bound = 1;
@@ -14461,7 +14679,7 @@ static void vp_draw_raw(const D3D12DrawRecord* dr, int* ib_bound, int* raw_bound
         if (*raw_bound != want) {
             cl->lpVtbl->SetGraphicsRootShaderResourceView(cl, 3, want == 2
                 ? s_vpass.lit->lpVtbl->GetGPUVirtualAddress(s_vpass.lit) + (u64)s_d3d.vp_parity * s_vpass.lit_half
-                : s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb) + (u64)s_d3d.vp_parity * MAX_VERTICES * 256);
+                : s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb) + (u64)s_d3d.vp_parity * s_vb_half);
             *raw_bound = want;
         }
         cl->lpVtbl->SetGraphicsRoot32BitConstant(cl, 4, sg->lit ? sg->lhdr : sg->hdr, 0);
@@ -14493,7 +14711,7 @@ static unsigned long long s_cb_written, s_cb_shared, s_cb_same_bank;
  * (see s_vp_raw_hlsl), from the state the draw was recorded with. */
 static void vp_record_raw_cb(u32 slot, const rsx_state* st)
 {
-    if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
+    if (!s_cbuf.cur || !st || slot >= MAX_DRAWS) return;
     u32 fa[64];
     float fk[64];
     for (int i = 0; i < 16; i++) {
@@ -14605,12 +14823,12 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     const rsx_state* st = s_d3d.current_rsx_state;
     s_cbimg_ok = 0;
     s_cbimg_raw = 0;
-    if (!s_d3d.vp_cb_mapped || !st || slot >= MAX_DRAWS) return;
+    if (!s_cbuf.cur || !st || slot >= MAX_DRAWS) return;
     /* b1 as of this draw: fp_alpha, and the program's inline constants as
      * the guest has patched them for it, in a slot as long as they need.
      * fp_tcscale[] waits for the replay, which knows the target each unit
      * reads (dr_coord_scales). */
-    if (s_d3d.vp_fpcb_mapped && dr) {
+    if (s_fbuf.cur && dr) {
         extern uint8_t* vm_base;
         extern u32 cellGcmResolveLocated(int, u32);
         static rsx_fp_constant_block kb;   /* only the recording thread */
@@ -14627,7 +14845,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             if (nk > (int)FP_CB_MAX_K) nk = (int)FP_CB_MAX_K;
         }
         const u32 bytes = ((FPCB_CONSTS + (nk ? (u32)nk : 1u)) * 16u + 255u) & ~255u;
-        if (s_fpcb_used + bytes > FPCB_HALF) {
+        if (!up_grow(&s_fbuf, s_fpcb_used + bytes)) {
             static int _f = 0;
             if (PS3_LOG_FIRST(_f, 4))
                 fprintf(stderr, "[D3D12] b1 half full (%u bytes this frame); the draw shares slot 0%c",
@@ -14637,7 +14855,7 @@ static void vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             dr->fpcb_off = s_fpcb_used;
             s_fpcb_used += bytes;
         }
-        float* ts = (float*)((char*)s_d3d.vp_fpcb_mapped + (u64)s_d3d.vp_parity * FPCB_HALF + dr->fpcb_off);
+        float* ts = (float*)((char*)s_fbuf.cur->map + (u64)s_d3d.vp_parity * s_fbuf.cur->half + dr->fpcb_off);
         if (nk > 0) memcpy(ts + FPCB_CONSTS * 4, kv, (size_t)nk * 16u);
         /* fp_alpha: x the alpha test's reference, y the WPOS window height
          * when its origin is the bottom edge (0 otherwise), z the pixel-centre
@@ -14865,13 +15083,13 @@ static int vp_cb_commit(D3D12DrawRecord* dr, u32 slot)
         s_cblast_bank = s_cbimg_bank;       /* the same words */
         return 1;
     }
-    if (s_cb_next >= slots) {
+    if (s_cb_next >= slots || !up_grow(&s_cbuf, (s_cb_next + 1u) * VP_CB_STRIDE)) {
         s_batch_cb_dropped++;
         if (s_fg.obj_n && s_fg.obj[s_fg.obj_n - 1] == slot) s_fg.obj_n--;
         return 0;
     }
     const u32 cs = s_cb_next++;
-    char* dst = (char*)s_d3d.vp_cb_mapped + ((u64)s_d3d.vp_parity * VP_CB_SLOTS + cs) * VP_CB_STRIDE;
+    char* dst = (char*)s_cbuf.cur->map + (u64)s_d3d.vp_parity * s_cbuf.cur->half + (u64)cs * VP_CB_STRIDE;
     memcpy(dst, s_cbimg, VP_CB_IMG);
     if (s_cbimg_raw) memcpy(dst + VP_CB_RAW_OFF, s_cbimg + VP_CB_RAW_OFF, VP_CB_RAW_BYTES);
     memcpy(s_cblast, s_cbimg, VP_CB_IMG);
@@ -19125,7 +19343,7 @@ static void rf_vp_begin(void)
             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, vpso);
             s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
-                s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb));
+                s_cbuf.cur ? s_cbuf.cur->va : 0);
             ID3D12DescriptorHeap* heaps[] = { s_d3d.srv_heap, s_d3d.samp_heap };
             s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, heaps);
             D3D12_GPU_DESCRIPTOR_HANDLE gh;
@@ -19135,8 +19353,8 @@ static void rf_vp_begin(void)
             for (int _s = 0; _s < VP_TEX_UNITS; _s++) samp_bound[_s] = -1;
             D3D12_VERTEX_BUFFER_VIEW vbv;
             vbv.BufferLocation = s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb)
-                               + (u64)s_d3d.vp_parity * MAX_VERTICES * 256;
-            vbv.SizeInBytes    = MAX_VERTICES * 256;
+                               + (u64)s_d3d.vp_parity * s_vb_half;
+            vbv.SizeInBytes    = s_vb_half;
             vbv.StrideInBytes  = 256;   /* 16 float4 attrib slots */
             s_d3d.cmd_list->lpVtbl->IASetVertexBuffers(s_d3d.cmd_list, 0, 1, &vbv);
             D3D12_GPU_DESCRIPTOR_HANDLE gh_base;
@@ -19382,7 +19600,7 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                       if (tt < 0) { const char* e = getenv("VP_TESTTRI"); tt = e ? atoi(e) : 0; }
                       if (tt && want >= 0 && s_d3d.vp_vb_mapped) {
                           float* vtx = (float*)((char*)s_d3d.vp_vb_mapped
-                              + (u64)s_d3d.vp_parity * MAX_VERTICES * 256u
+                              + (u64)s_d3d.vp_parity * s_vb_half
                               + (u64)1000 * 256u);
                           static const float tri[3][4] = {
                               {-2.0f, -2.0f, 0.0f, 1.0f},
@@ -19630,11 +19848,12 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                 /* Per-draw constants: this draw's vp_cb, and its b1 slot with
                  * the coordinate scale of each unit's texture as bound now, and
                  * in .z the lanes its fetches decode from sRGB (_rsx_gamma_dyn). */
-                if (s_d3d.vp_fpcb_mapped && !dr->is_clear) {
+                const UpHalves* const fbb = s_fbuf.cur;    /* one and the same for this draw (UpGrow) */
+                if (fbb && !dr->is_clear) {
                     float sc[VP_TEX_UNITS][2];
                     dr_coord_scales(dr, sc);
-                    float* ts = (float*)((char*)s_d3d.vp_fpcb_mapped
-                        + (u64)s_d3d.vp_parity * FPCB_HALF + dr->fpcb_off);
+                    float* ts = (float*)((char*)fbb->map
+                        + (u64)s_d3d.vp_parity * fbb->half + dr->fpcb_off);
                     for (int _u = 0; _u < VP_TEX_UNITS; _u++) {
                         y16_edge_scale(dr, _u, sc[_u]);
                         ts[_u * 4 + 0] = sc[_u][0]; ts[_u * 4 + 1] = sc[_u][1];
@@ -19648,13 +19867,12 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     }
                     if (fp_dyn_on()) fp_dyn_state(dr, ts);
                 }
+                const UpHalves* const cbb = s_cbuf.cur;
                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 0,
-                    s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
-                    + ((u64)s_d3d.vp_parity * VP_CB_SLOTS + dr->cb_slot) * VP_CB_STRIDE);
-                if (s_d3d.vp_fpcb)
+                    cbb->va + (u64)s_d3d.vp_parity * cbb->half + (u64)dr->cb_slot * VP_CB_STRIDE);
+                if (fbb)
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 2,
-                        s_d3d.vp_fpcb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_fpcb)
-                        + (u64)s_d3d.vp_parity * FPCB_HALF + dr->fpcb_off);
+                        fbb->va + (u64)s_d3d.vp_parity * fbb->half + dr->fpcb_off);
                 /* DRAWARGS=<N>: the arguments actually handed to the GPU, plus
                  * the target they are aimed at. A zero vertex count, or a start
                  * vertex past the buffer, rasterises nothing while every other
@@ -19697,8 +19915,8 @@ static u32 rf_vp_draws(u32 from, u32 to, int ahead)
                     if (!ib_bound) {
                         D3D12_INDEX_BUFFER_VIEW ibv;
                         ibv.BufferLocation = s_d3d.vp_ib->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_ib)
-                                           + (u64)s_d3d.vp_parity * VP_MAX_INDICES * 4;
-                        ibv.SizeInBytes = (2u - s_d3d.vp_parity) * VP_MAX_INDICES * 4 + s_res_ib_size * 4;
+                                           + (u64)s_d3d.vp_parity * s_ib_half * 4;
+                        ibv.SizeInBytes = (2u - s_d3d.vp_parity) * s_ib_half * 4 + s_res_ib_size * 4;
                         ibv.Format = DXGI_FORMAT_R32_UINT;
                         s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
                         ib_bound = 1;
@@ -19853,7 +20071,7 @@ static void fg_objects(void)
     const D3D12_RECT sc = { 0, 0, (LONG)s_d3d.pw, (LONG)s_d3d.ph };
     cl->lpVtbl->RSSetViewports(cl, 1, &vp);
     cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
-    const u64 cb = s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb) + (u64)s_d3d.vp_parity * VP_CB_SLOTS * VP_CB_STRIDE;
+    const u64 cb = s_cbuf.cur->va + (u64)s_d3d.vp_parity * s_cbuf.cur->half;
     for (u32 i = 0; i < s_fg.obj_n; i++) {
         const D3D12DrawRecord* dr = &s_d3d.draws[s_fg.obj[i]];
         ID3D12PipelineState* pso = dr->raw ? fg_obj_pso(dr->vs_idx) : NULL;
@@ -20062,12 +20280,13 @@ static void render_frame(void)
     vpass_submit(fi);      /* the vertex pass, executed before the batch's list */
     s_dbg_last_draws = s_d3d.draw_count;
     s_d3d.vb_offset  = 0; /* reset for next frame */
+    up_batch_end(s_d3d.vp_vb_offset, s_d3d.vp_ib_offset);
     s_d3d.vp_vb_offset = 0;
     {   /* the most indexes a frame took so far, said at each new 1 Mi (issue #84: the index buffer's size) */
         static u32 s_ib_peak;
         if (s_d3d.vp_ib_offset >> 20 > s_ib_peak >> 20)
             fprintf(stderr, "[D3D12] a frame took %u of %u indexes, the most so far%c", s_d3d.vp_ib_offset,
-                    VP_MAX_INDICES, 10);
+                    s_ib_half, 10);
         if (s_d3d.vp_ib_offset > s_ib_peak) s_ib_peak = s_d3d.vp_ib_offset;
     }
     s_d3d.vp_ib_offset = 0;
@@ -21671,7 +21890,7 @@ static void vpass_submit(u32 fi)
     cl->lpVtbl->SetComputeRootSignature(cl, s_vpass.rs);
     vpass_barrier(cl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     cl->lpVtbl->SetComputeRootShaderResourceView(cl, 0,
-        s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb) + (u64)par * MAX_VERTICES * 256);
+        s_d3d.vp_vb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_vb) + (u64)par * s_vb_half);
     cl->lpVtbl->SetComputeRootShaderResourceView(cl, 1,
         s_vpass.tab->lpVtbl->GetGPUVirtualAddress(s_vpass.tab) + (u64)par * VPT_HALF);
     cl->lpVtbl->SetComputeRootUnorderedAccessView(cl, 2,
@@ -22064,10 +22283,10 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
     u32 quads = count / 4;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     u32 o = 0;
     for (u32 q = 0; q < quads; q++) {
         VPSlot c[4][16];
@@ -22097,14 +22316,14 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (count > maxv) { s_drop_draws++;
         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
                     state->shader_program, count, maxv, 10); }
         count = maxv - (maxv % 3); }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     { double _tv = perf_on() ? perf_now() : 0.0;
       for (u32 k = 0; k < count; k++)
           read_vp_vertex(state, first + k, &out[k*16]);
@@ -22164,10 +22383,10 @@ static u32 upload_strip_vp(const rsx_state* state, u32 first, u32 count, int fan
     if (!state->vertex_attribs[0].enabled) return 0;
     if (count < 3) return 0;
     u32 tris = count - 2;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (tris * 3 > maxv) tris = maxv / 3;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
     for (u32 t = 0; t < tris; t++) {
@@ -22208,10 +22427,10 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     u32 quads = count / 4;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (quads * 6 > maxv) quads = maxv / 6;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
     for (u32 q = 0; q < quads; q++) {
@@ -22415,7 +22634,7 @@ static void ib_full_note(u32 count)
     s_ib_full++;
     if (PS3_LOG_FIRST(n, 4))
         fprintf(stderr, "[D3D12] the frame's index buffer is full (%u of %u indices, %u more asked):"
-                        " batches go to the CPU's conversion%c", s_d3d.vp_ib_offset, VP_MAX_INDICES, count, 10);
+                        " batches go to the CPU's conversion%c", s_d3d.vp_ib_offset, s_ib_half, count, 10);
 }
 
 static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int cont)
@@ -22424,7 +22643,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped) return 0;
     if (!state->vertex_attribs[0].enabled || !count) return 0;
-    if (s_d3d.vp_ib_offset + count > VP_MAX_INDICES) { ib_full_note(count); return 0; }
+    if (s_d3d.vp_ib_offset + count > s_ib_half) { ib_full_note(count); return 0; }
     if (!s_ix_stamp) {
         s_ix_stamp = (u32*)calloc(1u << 20, sizeof(u32));
         s_ix_slot  = (u32*)malloc((1u << 20) * sizeof(u32));
@@ -22435,8 +22654,8 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         s_ix_vbase  = s_d3d.vp_vb_offset / VP_VERT_STRIDE;
         s_ix_nverts = 0;
     }
-    VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE);
-    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+    VPSlot* vb = (VPSlot*)((u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * s_vb_half);
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * s_ib_half + s_d3d.vp_ib_offset;
     const int local = ((state->index_array_dma & 0xF) == 0);
     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
@@ -22448,7 +22667,7 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         const u32 ix = sixteen ? (((u32)ip[kk * 2] << 8) | ip[kk * 2 + 1])
                                : (((u32)ip[kk * 4] << 24) | ((u32)ip[kk * 4 + 1] << 16) |
                                   ((u32)ip[kk * 4 + 2] << 8) | ip[kk * 4 + 3]);
-        if (ix >= (1u << 20) || s_ix_vbase + n >= MAX_VERTICES) {
+        if (ix >= (1u << 20) || s_ix_vbase + n >= s_vb_half / VP_VERT_STRIDE) {
             /* Out of range for the tables, or the buffer is full: abandon the
              * run; nothing of it is published, the list path takes the draw. */
             s_ix_run_valid = 0;
@@ -22558,20 +22777,30 @@ static unsigned long long s_kept_draws, s_kept_fills;
 static int kept_resident(rsx_kept* k)
 {
     if (s_res_retiring) return 0;   /* starting over: not even a block that is there (see render_frame) */
-    if (k->res_state && k->res_gen == s_res_gen) return k->res_state == 1;
     const u32 rs = k->skin ? k->rec : k->stride;
     const u32 vb = (k->nverts * rs + 64u + 255u) & ~255u, nix = k->list_bytes / 2u;
+    if (k->res_seen != s_res_stretch) {
+        k->res_seen = s_res_stretch;
+        s_res_live[0] += vb;
+        s_res_live[1] += nix;
+    }
+    if (k->res_state && k->res_gen == s_res_gen) return k->res_state == 1;
     k->res_gen = s_res_gen;
     if (s_res_vb_used + vb > s_res_vb_size || s_res_ib_used + nix > s_res_ib_size) {
+        if (!s_bigjob.off) {        /* through the ring until there is room (up_batch_end) */
+            s_res_want = 1;
+            k->res_state = 0;
+            return 0;
+        }
         k->res_state = 2;
         s_res_full = 1;
         return 0;
     }
-    u8* d = (u8*)s_d3d.vp_vb_mapped + (u64)2 * MAX_VERTICES * VP_VERT_STRIDE + s_res_vb_used;
+    u8* d = (u8*)s_d3d.vp_vb_mapped + (u64)2 * s_vb_half + s_res_vb_used;
     const u8* v = (const u8*)k->verts;
     if (k->rec == rs) memcpy(d, v, (size_t)k->nverts * k->rec);
     else for (u32 i = 0; i < k->nverts; i++) memcpy(d + (size_t)i * rs, v + (size_t)i * k->rec, k->rec);
-    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)2 * VP_MAX_INDICES + s_res_ib_used;
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)2 * s_ib_half + s_res_ib_used;
     const u8* l = (const u8*)k->list;
     for (u32 i = 0; i < nix; i++) ib[i] = ((u32)l[2 * i] << 8) | l[2 * i + 1];
     if (!k->res_n) k->res_lo = 0xFFFFFFFFu;
@@ -22656,7 +22885,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
     if (k->res_hi >= k->nverts) return kept_no(KD_PAST_VERTS);
     const u32 par = s_d3d.vp_parity, lo = k->res_lo, hi = k->res_hi;
     /* the resident bytes, from the half's start, as a segment's bases are */
-    const u32 rv = (2u - par) * (u32)(MAX_VERTICES * VP_VERT_STRIDE) + k->res_vb;
+    const u32 rv = (2u - par) * s_vb_half + k->res_vb;
 
     u32 bslot[16], bd[16];
     int nb = 0;
@@ -22707,7 +22936,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         at += len;
     }
     at = (at + 15) & ~15ull;
-    if (at + 256 > (u64)MAX_VERTICES * VP_VERT_STRIDE) return kept_no(KD_VB_FULL);
+    if (at + 256 > (u64)s_vb_half) return kept_no(KD_VB_FULL);
     const u32 data = (u32)(at - hdr);
 
     u32 lhdr = 0;
@@ -22747,7 +22976,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
         lit = 1;
         if (s_vs_on > 0) { s_vs.lit_segs++; s_vs.lit_verts += k->nverts; }
     }
-    u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)par * MAX_VERTICES * VP_VERT_STRIDE;
+    u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)par * s_vb_half;
     for (int g = 0; g < ng; g++)
         memcpy(base + gr[g].dst, vm_base + gr[g].src, (size_t)(gr[g].end - gr[g].start));
     u32 hb[16] = {0};
@@ -22758,7 +22987,7 @@ static u32 upload_tris_kept(const rsx_state* state, rsx_kept* k, u32 io, u32 fir
     memcpy(base + hdr, hb, sizeof hb);
     s_d3d.vp_vb_offset = (u32)((at + 16 + VP_VERT_STRIDE - 1) / VP_VERT_STRIDE * VP_VERT_STRIDE);
     VPRawSeg* sg = &s_seg[s_seg_n++];
-    sg->ib_first = (2u - par) * VP_MAX_INDICES + k->res_ib + first;
+    sg->ib_first = (2u - par) * s_ib_half + k->res_ib + first;
     sg->count    = count;
     sg->hdr      = (u32)hdr;
     sg->lo = lo; sg->hi = hi;
@@ -22775,7 +23004,7 @@ static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int 
     extern u32 cellGcmResolveLocated(int local, u32 offset);
     if (!state || !vm_base || !s_d3d.vp_vb_mapped || !s_d3d.vp_ib_mapped || !count) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
-    if (s_d3d.vp_ib_offset + count > VP_MAX_INDICES) { ib_full_note(count); return 0; }
+    if (s_d3d.vp_ib_offset + count > s_ib_half) { ib_full_note(count); return 0; }
     if (s_seg_n >= VP_MAX_SEGS) return 0;
     { static int pos = -1; if (pos < 0) pos = getenv("VTX_POS") ? 1 : 0; if (pos) return 0; }
     {   u32 kio = 0;
@@ -22793,7 +23022,7 @@ static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int 
 #define RAW_IX(kk) (sixteen ? (((u32)ip[(kk) * 2] << 8) | ip[(kk) * 2 + 1]) \
                             : (((u32)ip[(kk) * 4] << 24) | ((u32)ip[(kk) * 4 + 1] << 16) | \
                                ((u32)ip[(kk) * 4 + 2] << 8) | ip[(kk) * 4 + 3]))
-    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
+    u32* ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * s_ib_half + s_d3d.vp_ib_offset;
     u32 lo, hi;
     /* VTX_IX_SIMD=0: a word at a time, as before (rsx_index_copy.h). */
     { static int simd = -1;
@@ -22864,9 +23093,9 @@ static u32 upload_tris_vp_raw(const rsx_state* state, u32 first, u32 count, int 
         need += len + 16;
     }
     const u64 hdr = ((u64)s_d3d.vp_vb_offset + 15) & ~15ull;
-    if (hdr + need > (u64)MAX_VERTICES * VP_VERT_STRIDE) return 0;
+    if (hdr + need > (u64)s_vb_half) return 0;
 
-    u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE;
+    u8* base = (u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * s_vb_half;
     u64 at = hdr + 64;
     for (int g = 0; g < ng; g++) {
         at = (at + 15) & ~15ull;
@@ -22910,14 +23139,14 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
     if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
     if (!state->vertex_attribs[0].enabled) return 0;
     vp_attrs_dbg(state);
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (count > maxv) { s_drop_draws++;
         { static int _n = 0; if (getenv("VBFULL") && PS3_LOG_FIRST(_n, 12))
             fprintf(stderr, "[VBFULL] fp=0x%X wanted %u verts, room for %u%c",
                     state->shader_program, count, maxv, 10); }
         count = maxv - (maxv % 3); }
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     { double _tv = perf_on() ? perf_now() : 0.0;
       vc_begin_draw();
       for (u32 k = 0; k < count; k++)
@@ -23130,10 +23359,10 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
     if (!state->vertex_attribs[0].enabled) return 0;
     if (count < 3) return 0;
     u32 tris = count - 2;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
+    u32 maxv = (s_vb_half - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     if (tris * 3 > maxv) tris = maxv / 3;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
-        + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
+        + (u64)s_d3d.vp_parity * s_vb_half + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
     for (u32 t = 0; t < tris; t++) {
@@ -24058,6 +24287,7 @@ void rsx_d3d12_backend_shutdown(void)
 
     wait_for_gpu();
     sj_stop();   /* a worker may be creating a pipeline on the device */
+    if (s_bigjob.th) WaitForSingleObject(s_bigjob.th, INFINITE);    /* or the next vertex and index buffers */
 #ifdef PS3RECOMP_DLSS
     rsx_dlss_shutdown();
 #endif

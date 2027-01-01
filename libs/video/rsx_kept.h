@@ -6,7 +6,8 @@
  * D3D12 backend puts them in a resident part of its vertex and index buffers the first time and draws
  * from there: nothing is copied per frame. Any other path through the backend gets them written to
  * the ring first (kept_fill), so the ring's bytes stay a valid fallback. When the resident part fills
- * up it starts over, and blocks still drawn go in again.
+ * up a larger one takes its place, or a new one of its size when most of it is no longer drawn; the
+ * blocks still drawn go in again then.
  *
  * The block keeps the vertexes' first 16 bytes in the ring: a block is taken only while guest memory
  * holds them, as with the vertex pass's records.
@@ -36,6 +37,7 @@ typedef struct rsx_kept {
     uint32_t res_vb, res_ib;    /* byte and index offsets in the resident parts */
     uint32_t res_lo, res_hi, res_n;     /* the lowest and highest of the n indexes drawn so far */
     uint32_t res_state, res_gen;    /* 0 not tried, 1 resident, 2 no room; under which filling */
+    uint32_t res_seen;          /* the stretch of batches that last drew it */
 } rsx_kept;
 
 /* From any thread: the block at io is k's; NULL clears it. Before the hole that draws it. */

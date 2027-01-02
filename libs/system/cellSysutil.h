@@ -96,6 +96,13 @@ extern "C" {
 
 /* System cache path size */
 #define CELL_SYSCACHE_PATH_MAX  1055
+#define CELL_SYSCACHE_ERROR_ACCESS_ERROR  0x8002BC01
+
+/* Set by a port before the title starts: cellSysCacheMount answers ACCESS_ERROR
+ * and the title goes on without a cache. What a title caches of its disc is on
+ * the same drive as the "disc" here, so the copy gains nothing, and a copy that
+ * went wrong stays wrong (FIOS does not check what it reads back). */
+extern int g_ps3_no_syscache;
 
 /* Disc game types */
 #define CELL_DISCGAME_TYPE_DISC    1

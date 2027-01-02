@@ -596,6 +596,8 @@ s32 cellSysutilDisableBgmPlaybackEx(void)
  * System cache
  * -----------------------------------------------------------------------*/
 
+int g_ps3_no_syscache;
+
 s32 cellSysCacheMount(char* param)
 {
     /* The argument is a GUEST EA of CellSysCacheParam:
@@ -607,6 +609,10 @@ s32 cellSysCacheMount(char* param)
     uint32_t ea = (uint32_t)(uintptr_t)param;
     if (!ea)
         return CELL_EINVAL;
+    if (g_ps3_no_syscache) {
+        printf("[cellSysutil] SysCacheMount: no cache in this port\n");
+        return (s32)CELL_SYSCACHE_ERROR_ACCESS_ERROR;
+    }
 
     char cache_id[33];
     memcpy(cache_id, vm_base + ea, 32);

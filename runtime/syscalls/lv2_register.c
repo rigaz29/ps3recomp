@@ -1647,6 +1647,32 @@ static int64_t sys_spu_thread_group_connect_event_all_threads_handler(ppu_contex
     return (int64_t)(int32_t)result;
 }
 
+/* What spu_printf was to print: its event carries the local store address of its
+ * arguments, a quadword each, the format's address first. " says "<format>"" and
+ * the first argument, or "" when the mailbox does not hold such an address. The
+ * format says what went wrong in an SPU library ("EDGE ZLIB ERROR: ..."). */
+static const char* spu_printf_text(const spu_context* spu)
+{
+    static _Thread_local char out[160];
+    const uint32_t at = spu->ch_out_mbox.count ? spu->ch_out_mbox.value : 0;
+    out[0] = 0;
+    if (!at || (at & 15) || at + 32 > SPU_LS_SIZE) return out;
+    const uint8_t* a = spu->ls + at;
+    const uint32_t fmt = (uint32_t)a[0] << 24 | a[1] << 16 | a[2] << 8 | a[3];
+    const uint32_t arg = (uint32_t)a[16] << 24 | a[17] << 16 | a[18] << 8 | a[19];
+    char text[100];
+    unsigned n = 0;
+    while (n < sizeof text - 1 && fmt && fmt + n < SPU_LS_SIZE) {
+        const uint8_t c = spu->ls[fmt + n];
+        if (c >= 0x20 && c < 0x7F) text[n++] = (char)c;
+        else if (!c || c == '\n') break;
+        else return out;
+    }
+    text[n] = 0;
+    if (n >= 4) snprintf(out, sizeof out, " says \"%s\" 0x%08X", text, arg);
+    return out;
+}
+
 /* The interrupt mailbox encodes send_event (0..63) or throw_event (64..127).
  * The preceding ordinary mailbox word is data, not a separate PPU event. */
 static int spu_deliver_user_event(spu_context* spu, uint32_t value)
@@ -1657,8 +1683,8 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
     extern uint32_t spurs_port_queue(uint32_t port);
     if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {
         if (code < 128) { static int n; if (PS3_LOG_FIRST(n, 16))
-            fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
-                    code & 63, spu->image_id, value); }
+            fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)%s\n",
+                    code & 63, spu->image_id, value, spu_printf_text(spu)); }
         return 0;
     }
     /* Task-exit handlers signal an LV2 flag, not an SPU user-event queue.

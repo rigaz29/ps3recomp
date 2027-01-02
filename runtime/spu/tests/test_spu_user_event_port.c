@@ -135,6 +135,20 @@ int main(void)
     r = send_event(0x2A, &ms);
     CHECK(r == CELL_ENOTCONN && ms < 50.0, "an SPU with no thread: answer 0x%08X after %.0f ms (no wait)", r, ms);
 
+    /* spu_printf's event: the mailbox holds the address of its arguments, the format's address first. */
+    memset(&spu, 0, sizeof spu); spu.ls = spu.ls_store;
+    spu.ls[0x1000 + 2] = 0x20; spu.ls[0x1010 + 3] = 0xFD;                /* format at 0x2000, then 0xFD */
+    memcpy(spu.ls + 0x2000, "EDGE ZLIB ERROR: %d\n", 21);
+    spu_channel_write(&spu.ch_out_mbox, 0x1000);
+    CHECK(!strcmp(spu_printf_text(&spu), " says \"EDGE ZLIB ERROR: %d\" 0x000000FD"), "spu_printf's text: %s", spu_printf_text(&spu));
+    spu.ls[0x2003] = 0x07;
+    CHECK(!*spu_printf_text(&spu), "not a text: %s", spu_printf_text(&spu));
+    spu_channel_read(&spu.ch_out_mbox);
+    spu_channel_write(&spu.ch_out_mbox, 0x7001AD00);
+    CHECK(!*spu_printf_text(&spu), "not a local store address: %s", spu_printf_text(&spu));
+    spu_channel_read(&spu.ch_out_mbox);
+    CHECK(!*spu_printf_text(&spu), "an empty mailbox: %s", spu_printf_text(&spu));
+
     printf("[spu_user_event_port] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     free(vm_base);
     return fails ? 1 : 0;

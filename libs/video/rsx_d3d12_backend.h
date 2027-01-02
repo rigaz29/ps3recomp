@@ -77,6 +77,11 @@ u32 rsx_d3d12_backend_view_height(void);
 /* fn(vk) for each key pressed in the window, before the backend's own keys (F11, F12, Esc...): not 0, it is taken. On
  * the window's thread. */
 void rsx_d3d12_backend_key_hook(int (*fn)(int vk));
+
+/* Called after the log names a texture whose bytes F9 found wrong in the title's memory (tex_check_bind): where the
+ * wrong ones lie, as a guest address, and how many. On the thread that draws. */
+void rsx_d3d12_backend_tex_check_hook(void (*fn)(u32 addr, u32 bytes));
+
 /* fn(c) for each UTF-16 unit typed into the window (WM_CHAR): what the keyboard's layout or its input method makes of
  * the keys. On the window's thread. */
 void rsx_d3d12_backend_char_hook(void (*fn)(unsigned c));

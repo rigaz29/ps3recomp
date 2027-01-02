@@ -388,6 +388,9 @@ jobs:
           # Texture offsets are 31 bits; bit 31 is not an address bit.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_rsx_texture_offset libs/video/tests/test_rsx_texture_offset.c libs/video/rsx_dispatch.c
           /tmp/test_rsx_texture_offset
+          # A DXT chain's levels against each other (F9 in the D3D12 backend).
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_tex_check libs/video/tests/test_rsx_tex_check.c libs/video/rsx_texture_layout.c
+          /tmp/test_rsx_tex_check
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_command_texture_offset libs/video/tests/test_rsx_command_texture_offset.c libs/video/rsx_commands.c
           /tmp/test_rsx_command_texture_offset
 

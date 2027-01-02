@@ -30,6 +30,7 @@
 #include "rsx_primitives.h"
 #include "rsx_vertex_fetch.h"
 #include "rsx_texture_layout.h"
+#include "rsx_tex_check.h"
 #include "rsx_tex_replace.h"   /* a port's pictures in place of the guest's textures */
 #include "rsx_index_copy.h"
 #include <stdio.h>
@@ -580,6 +581,8 @@ typedef struct {
     u8  csum_next;      /* the part to compare next */
     u8  again;          /* uploaded again at its next bind, whatever the checksum: its bytes
                          * changed while they were read, or F9 dropped the cache */
+    u8  chk;            /* F9: its levels are still to be compared (tex_check_bind): 1, or 2 once found wrong */
+    u32 chk_frame;      /* when it was found wrong the first time */
     int cube;           /* its shape (tex_shape_*): 0 a 2D image, 1 a 6-face cube
                          * sampled as TextureCube, else a volume (Texture3D)
                          * of the depth above bit 8 */
@@ -13690,6 +13693,64 @@ static void tex_mipcheck(u32 off, u32 w, u32 h, u32 fmt, u32 nlev, const rsx_tex
     fprintf(stderr, "\n");
 }
 
+/* F9, beside reading every texture again: the DXT textures the draws bind in the next TEX_CHECK_FRAMES frames have their
+ * levels compared with one another as they lie in the title's memory (rsx_tex_check.h), from the first level the draw
+ * may sample on: God of War: Ascension keeps a streamed texture to its lower levels while the top ones are not there.
+ * One that does not match is looked at again TEX_CHECK_AGAIN frames later, as the title may be writing it, and then
+ * named in the log. So a player who sees a broken texture that F9 does not mend (issues #9, #131) can show whether its
+ * bytes are wrong in the title's memory, and which of them; the port's hook adds what it knows of the place.
+ * At most TEX_CHECK_BYTES a frame: reading them all at once would hold the picture. */
+#define TEX_CHECK_FRAMES 300u
+#define TEX_CHECK_AGAIN  20u
+#define TEX_CHECK_BYTES  (16u << 20)
+static struct { int on; u32 end, frame, bytes, done, other, wrong; } s_tex_chk;
+static void (*s_tex_check_hook)(u32 addr, u32 bytes);
+void rsx_d3d12_backend_tex_check_hook(void (*fn)(u32 addr, u32 bytes)) { s_tex_check_hook = fn; }
+
+static void tex_check_start(void)
+{
+    memset(&s_tex_chk, 0, sizeof s_tex_chk);
+    s_tex_chk.on = 1;
+    s_tex_chk.end = (u32)s_d3d.frame_count + TEX_CHECK_FRAMES;
+}
+
+static void tex_check_bind(int ts, u32 lod)
+{
+    extern uint8_t* vm_base;
+    VPTexSlot* t = &s_d3d.vp_tex[ts];
+    const u32 now = (u32)s_d3d.frame_count;
+    if ((int)(now - s_tex_chk.end) >= 0) {
+        s_tex_chk.on = 0;
+        fprintf(stderr, "[tex-check] %u textures in use compared, %u of them wrong; %u of other kinds not compared%c",
+                s_tex_chk.done, s_tex_chk.wrong, s_tex_chk.other, 10);
+        fflush(stderr);
+        return;
+    }
+    if (!t->chk || (t->chk == 2 && now - t->chk_frame < TEX_CHECK_AGAIN)) return;
+    if (s_tex_chk.frame != now) { s_tex_chk.frame = now; s_tex_chk.bytes = 0; }
+    if (s_tex_chk.bytes >= TEX_CHECK_BYTES) return;
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    rsx_tex_check c;
+    const u32 nlev = t->cube ? 0u : rsx_texture_mip_chain(t->fmt, t->w, t->h, t->levels, 0, lv);
+    const int got = rsx_tex_check_chain(vm_base + t->off, lv, nlev, lod >> 8, &c);
+    if (got < 0) { t->chk = 0; s_tex_chk.other++; return; }
+    s_tex_chk.bytes += lv[nlev - 1].offset + lv[nlev - 1].tl.face_bytes;
+    if (got && t->chk == 1) { t->chk = 2; t->chk_frame = now; return; }
+    t->chk = 0;
+    s_tex_chk.done++;
+    if (!got) return;
+    if (++s_tex_chk.wrong > 24) return;
+    const u32 rb = lv[c.level].tl.face_bytes / (c.rows ? c.rows : 1u);
+    const u32 at = t->off + lv[c.level].offset + c.first * rb;
+    fprintf(stderr, "[tex-check] 0x%08X %ux%u format 0x%02X, %u levels, used from level %.2f: level %u (%ux%u, at 0x%08X) "
+                    "is not the picture of level %u: %u of its %u rows of blocks, %u to %u, 0x%08X to 0x%08X, mean "
+                    "difference %u%c", t->off, t->w, t->h, t->fmt, nlev, lod / 256.0, c.level, lv[c.level].w,
+            lv[c.level].h, t->off + lv[c.level].offset, c.level - 1u, c.bad, c.rows, c.first, c.last, at,
+            at + (c.last - c.first + 1u) * rb, c.diff, 10);
+    if (s_tex_check_hook) s_tex_check_hook(at, (c.last - c.first + 1u) * rb);
+    fflush(stderr);
+}
+
 /* A volume's levels decoded into their footprints. Each level of the guest's
  * image is its slices one after another, face_bytes apart (linear), or one
  * Morton block over x, y and z (swizzled); a footprint holds a slice every
@@ -13825,7 +13886,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (s_tex_drop && InterlockedExchange(&s_tex_drop, 0)) {
         int n = 0;
         for (int i = 0; i < VP_TEX_SLOTS; i++)
-            if (s_d3d.vp_tex[i].res) { s_d3d.vp_tex[i].again = 1; n++; }
+            if (s_d3d.vp_tex[i].res) { s_d3d.vp_tex[i].again = 1; s_d3d.vp_tex[i].chk = 1; n++; }
+        tex_check_start();
         fprintf(stderr, "[tex] F9: the %d textures held are read again at their next bind%c", n, 10);
     }
     const u32 key_off = off;         /* lookup key: the offset as bound */
@@ -19246,6 +19308,7 @@ static void rf_prepass(u32 from, u32 to)
                      * compare the BOUND one. */
                     if (s_duck_off && dr->tex[_u].off == s_duck_off)
                         s_duck_raw = dr->tex[_u].raw;
+                    if (ts >= 0 && s_tex_chk.on) tex_check_bind(ts, vp_unit_lod(dr, _u, ts));
                     if (ts >= 0) {
                         /* The upload's own format: an X16 font atlas bound
                          * as R8 over an R16 resource sampled nothing. A port's

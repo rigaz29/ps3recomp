@@ -46,6 +46,7 @@ s32 sceNpCommerce2GetProductInfoGetResult(SceNpCommerce2Context ctx,
 s32 sceNpCommerce2AbortReq(SceNpCommerce2Context ctx);
 s32 sceNpCommerce2DestroyReq(SceNpCommerce2Context ctx);
 s32 sceNpCommerce2DoCheckoutFinishAsync(SceNpCommerce2Context ctx);
+s32 sceNpCommerce2ExecuteStoreBrowse(s32 targetType, const char* targetId, s32 userdata);
 
 #ifdef __cplusplus
 }

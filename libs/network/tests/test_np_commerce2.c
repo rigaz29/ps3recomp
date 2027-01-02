@@ -60,6 +60,9 @@ int main(void)
     for (int i = 0; i < 16; i++)
         assert(mem[HANDLER + i] == 0xAA);
 
+    /* no store to open: the title must hear that, or it waits to be closed */
+    assert(sceNpCommerce2ExecuteStoreBrowse(3, 0, 0) < 0);
+
     printf("test_np_commerce2: all passed\n");
     return 0;
 }

@@ -133,6 +133,17 @@ s32 sceNpCommerce2DestroyReq(SceNpCommerce2Context ctx)
     return CELL_OK;
 }
 
+/* On the console this leaves the title for the PlayStation Store. There is no
+ * store here, and CELL_OK would tell the title that it is about to be closed:
+ * God of War: Ascension then asks again every frame, with a new memory
+ * container each time, and the next level never finishes loading. */
+s32 sceNpCommerce2ExecuteStoreBrowse(s32 targetType, const char* targetId, s32 userdata)
+{
+    (void)targetId; (void)userdata;
+    printf("[sceNpCommerce2] ExecuteStoreBrowse(type=%d): there is no store, server error\n", targetType);
+    return SCE_NP_COMMERCE2_ERROR_SERVER_ERROR;
+}
+
 s32 sceNpCommerce2DoCheckoutFinishAsync(SceNpCommerce2Context ctx)
 {
     (void)ctx;
